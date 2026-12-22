@@ -51,10 +51,12 @@ struct Totals {
     double water{}, left{};          // Cubic meters of soil in the water, and off the map, less what came back.
     double returned{}, held{};       // Cubic meters put back at the springs, and waiting for its turn.
     double pending{};                // Cubic meters planned and not written yet, as an absolute sum.
+    double pendingCuts{}, pendingFills{};  // Terrain changes alone, excluding sediment corrections.
     double balance{}, dry{};         // Net unwritten fill, and the part of all fills stranded on dry land.
     double refused{};                // Forecast erosion canceled by a later ground survey.
     double dropped{}, carried{};     // Cubic meters the water dropped, and took away, when erosion was switched off.
     double columns{};                // Columns still to write while unloading, roughly.
+    double queued{};                 // Cubic meters in those writes, excluding skipped changes.
     double flowMs{};                 // Physics time per game second.
     int64_t simulated{};             // Completed seconds of erosion, excluding startup and shutdown.
     int active{};                    // Blocks with water in or beside them.
@@ -998,6 +1000,7 @@ class Session {
         totals.water = water * area, totals.left = (left - recycler.returned) * area;
         totals.returned = recycler.returned * area, totals.held = recycler.waiting() * area;
         totals.pending = (cuts + fills + std::abs(sediment.owed)) * area;
+        totals.pendingCuts = cuts * area, totals.pendingFills = fills * area;
         totals.balance = (fills - cuts - sediment.owed) * area;
         totals.dry = dry * area;
         totals.refused = sediment.refused * area;
@@ -1019,8 +1022,12 @@ class Session {
         if (ground.native) return 1;
         return change < 0 ? 16 : int(std::ceil(std::min(16.f, change * 16 / thin)));
     }
-    double remaining(float change) const {
-        return cost(change) * (change > Relief::lift ? std::ceil(change / Relief::lift) : 1.);
+    // Count both values on the same pass. The full inventory also includes
+    // subthreshold changes and refusals that have exhausted their retries.
+    struct WriteEstimate { double columns{}, volume{}; };
+    void estimate(WriteEstimate& writes, float change) const {
+        writes.columns += cost(change) * (change > Relief::lift ? std::ceil(change / Relief::lift) : 1.);
+        writes.volume += std::abs(double(change)) * frame.dx * frame.dx;
     }
     // Visit the flow cells of block `b` that lie on the map: k is 0 to 63, i is the index in the world, and `cell` the
     // index in a plain row-by-row array.
@@ -1033,16 +1040,16 @@ class Session {
     }
     // Write the largest changes first. A survey can reveal a new channel while the
     // queue drains, so refresh the set of wet blocks before redirecting any fills.
-    double prioritize(const World& w, const std::vector<int>& busy, std::vector<int>& ending) const {
+    WriteEstimate prioritize(const World& w, const std::vector<int>& busy, std::vector<int>& ending) const {
         std::vector<std::pair<float, int>> work;
-        double columns = 0;
+        WriteEstimate writes;
         for (int b = 0; b < blocksX * blocksZ; ++b) {
             float total = 0;
             bool wetBlock = false;
             each(w, b, [&](int, int i, size_t) {
                 const float acc = w.f[ACC][i];
                 wetBlock |= w.f[SEEN][i] > .002f;
-                if (worthWriting(acc)) total += std::abs(acc), columns += remaining(acc);
+                if (worthWriting(acc)) total += std::abs(acc), estimate(writes, acc);
             });
             // Pending replies and redirected deposits can reach initially empty blocks.
             if (total > 0 || busy[b] || wetBlock) work.push_back({-total, b});
@@ -1050,20 +1057,21 @@ class Session {
         std::sort(work.begin(), work.end());
         ending.clear();
         for (const auto& item : work) ending.push_back(item.second);
-        return columns;
+        return writes;
     }
     void begin(World& w, const Params& p, const std::vector<int>& busy, std::vector<int>& ending) {
         count(w);
         const double held = report().water, dropped = drop(w, p, true) * frame.dx * frame.dx;
         recycler.collect(w, true);
-        const double columns = prioritize(w, busy, ending);
+        const auto writes = prioritize(w, busy, ending);
         slowReplies = 0;
         tries.assign(size_t(frame.rows) * frame.cols, 0);
         layers.assign(busy.size(), 0);
         count(w);
         {
             Lock lock(gate);
-            totals.dropped = dropped, totals.carried = std::max(0., held - dropped - totals.water), totals.columns = columns;
+            totals.dropped = dropped, totals.carried = std::max(0., held - dropped - totals.water);
+            totals.columns = writes.columns, totals.queued = writes.volume;
         }
         nextInventory = clockMs + 1000;
         stage = Stage::Unloading;
@@ -1073,7 +1081,7 @@ class Session {
     bool flush(World& w, const Params& p, std::vector<int>& busy, std::vector<int>& ending) {
         int budget = ahead(p, busy);
         bool work = std::any_of(busy.begin(), busy.end(), [](int n) { return n > 0; });
-        double columns = 0;
+        WriteEstimate writes;
         std::vector<Job> out;
         const auto open = [&](int i, size_t cell) {
             return w.accepts(i, w.f[ACC][i]) && w.f[Z][i] < offMap && tries[cell] < Relief::lastPasses;
@@ -1107,7 +1115,7 @@ class Session {
                 // Count every remaining layer of the block in the time estimate.
                 each(w, b, [&](int, int i, size_t) {
                     const float acc = w.f[ACC][i];
-                    if (worthWriting(acc)) columns += remaining(acc);
+                    if (worthWriting(acc)) estimate(writes, acc);
                 });
                 continue;
             }
@@ -1120,7 +1128,7 @@ class Session {
                 job.changed |= uint64_t(1) << k;
                 job.change[k] = std::min(acc, Relief::lift);
                 if (budget > 0) job.shape[k].sample(w, i, true, ground.native);
-                columns += remaining(acc);
+                estimate(writes, acc);
                 ++n, need += cost(acc);
             });
             if (!n) continue;
@@ -1137,7 +1145,7 @@ class Session {
         }
         Lock lock(gate);
         dispatch(out);
-        totals.columns = columns;
+        totals.columns = writes.columns, totals.queued = writes.volume;
         return !work;
     }
 

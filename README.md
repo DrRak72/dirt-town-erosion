@@ -4,7 +4,7 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.8.5 reads settled mud and sand from the terrain when you reload a save. It builds on [phiresky's contributions](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing in a live game and on AMD and Intel GPUs.
+Version 0.8.6 shows how much work remains when you stop erosion. It retains 0.8.5's recovery of settled mud and sand from saved terrain and [phiresky's contributions](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing on AMD and Intel GPUs.
 
 ## What you need
 
@@ -85,7 +85,9 @@ Sand and mud settle wherever the water has carried them. At high speeds the wate
 
 In an open river, the excess goes off the map. The mod checks that there's a wet path to an exit, and current over a waterfall counts. In a closed basin, it uses up the space in the same pool first. It reports leftover suspended soil and skipped terrain changes separately.
 
-The remaining volume can include terrain changes the game hasn't applied yet, even after the water has dropped all its soil. At 25 cm resolution the mod skips deposits of 0.5 mm or less. A patch taking less than 7.5 mm per attempt gets up to 16 attempts. A refusal counts as eight.
+The progress card estimates the volume and number of column writes still in the queue. A deep deposit can take several writes. The card switches to a final check when the queue empties or less than 0.001 m³ remains.
+
+After the water drops its load, the final message lists skipped cuts and fills if they total at least 0.05 m³. These include thin layers and changes the game refused. At 25 cm resolution the mod skips deposits of 0.5 mm or less. A patch taking less than 7.5 mm per attempt gets up to 16 attempts. A refusal counts as eight. The mod keeps the net amount of waiting soil for the rest of this visit.
 
 ## Recycled soil
 

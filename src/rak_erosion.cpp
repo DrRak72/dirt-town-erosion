@@ -67,7 +67,7 @@ void reportDeposits(const Ground& ground) {
 
 void performance(const Session& s, const Totals& t) {
     if (!s.frames) return;
-    api->Log(modId, "Performance 0.8.5, %s, %s at %s. %.1f FPS (%.2f ms/frame, %.1f s sampled, baseline %.2f ms). "
+    api->Log(modId, "Performance 0.8.6, %s, %s at %s. %.1f FPS (%.2f ms/frame, %.1f s sampled, baseline %.2f ms). "
              "%lld s simulated, %llu columns written, %.2f ms/frame in terrain writer.",
              s.solverOnly ? "solver only" : "full erosion", s.backend == 1 ? "CUDA" : s.backend == 2 ? "DirectCompute" : "CPU",
              s.live().native ? "25 cm" : "1 m", 1000. * s.frames / s.frameTime, s.frameTime / s.frames,
@@ -186,8 +186,8 @@ void progress(Session& s, Stage stage) {
         else if (stage == Stage::Running) std::snprintf(line, sizeof line, "Stopping - finishing current step");
         else std::snprintf(line, sizeof line, "Off - %s", t.columns > s.columnsPerSecond() * 5 ?
                            "settling soil" : "checking final changes");
-        if (stage == Stage::Unloading)
-            std::snprintf(hint, sizeof hint, "%.3f m3 pending   /   ~%.0f columns   /   Stay on this site", t.pending, t.columns);
+        if (stage == Stage::Unloading && t.columns > 0 && t.queued >= .001)
+            std::snprintf(hint, sizeof hint, "%.3f m3 queued   /   ~%.0f column writes   /   Stay on this site", t.queued, t.columns);
         else std::snprintf(hint, sizeof hint, "Stay on this site");
     } else if (stage == Stage::Rebuilding) {
         const int done = s.rebuilt.load();
@@ -253,11 +253,11 @@ void report() {
             const double seconds = std::max(2., t.columns / s.columnsPerSecond() * s.stepMs / 1000 / stepSeconds);
             char text[220];
             // The final passes depend on blocked writes, not column throughput.
-            if (seconds <= 5)
-                std::snprintf(text, sizeof text, "Erosion off. Checking remaining changes (%.1f m3). Stay on this site.", t.pending);
+            if (seconds <= 5 || t.queued < .05)
+                std::snprintf(text, sizeof text, "Erosion off. Checking final terrain changes. Stay on this site.");
             else
                 std::snprintf(text, sizeof text, "Erosion off. Settling %.1f m3 of soil. About %.0f %s plus retries. Stay on this site.",
-                              t.pending, seconds < 90 ? seconds : seconds / 60, seconds < 90 ? "seconds" : "minutes");
+                              t.queued, seconds < 90 ? seconds : seconds / 60, seconds < 90 ? "seconds" : "minutes");
             say(text);
         }
         if (!nextProgress) api->Log(modId, "Water dropped %.1f m3. Estimated export at stop %.1f m3. Still suspended %.1f m3.",
@@ -357,13 +357,14 @@ void tick(uintptr_t site) {
         }
         stop("switched off");
         if (!on) {
-            if (ended.pending + ended.water >= .05) {
+            if (ended.pendingCuts + ended.pendingFills >= .05 || ended.water >= .05) {
                 char text[180];
                 if (ended.water >= .05)
                     std::snprintf(text, sizeof text, "Erosion off. %.2f m3 stayed in the water. %.2f m3 of terrain changes remain unwritten.",
-                                  ended.water, ended.pending);
+                                  ended.water, ended.pendingCuts + ended.pendingFills);
                 else
-                    std::snprintf(text, sizeof text, "Erosion off. Finished with %.2f m3 of terrain changes unwritten.", ended.pending);
+                    std::snprintf(text, sizeof text, "Erosion off. Finished. Skipped %.2f m3 of cuts and %.2f m3 of fills.",
+                                  ended.pendingCuts, ended.pendingFills);
                 return say(text);
             }
             return say("Erosion off. Finished settling soil.");

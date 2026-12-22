@@ -168,6 +168,7 @@ void connectApi(MLApi& a) {
         } else {
             CHECK(session && (session->unloading() || session->stage == Stage::Unloading || session->stage == Stage::Done));
             CHECK(card->hint && std::strstr(card->hint, "Stay on this site"));
+            CHECK(!std::strstr(card->hint, "~0 column") && std::strncmp(card->hint, "0.000 m3", 8) != 0);
             ++stoppingCards;
         }
     };
@@ -1117,8 +1118,9 @@ void testNativeShutdown() {
             w.f[DEPS][i] = .25f * thin;
         }
     s.begin(w, p, busy, ending);
+    CHECK(s.report().queued == 0 && std::abs(s.report().pending - .9) < 1e-6);
     CHECK(s.flush(w, p, busy, ending));
-    CHECK(s.jobs.empty() && s.report().columns == 0);
+    CHECK(s.jobs.empty() && s.report().columns == 0 && s.report().queued == 0);
     s.saveSoil(w);
     CHECK(visit.entries.size() == 1 && std::abs(visit.entries[0].sand + visit.entries[0].mud - .9) < 1e-6);
     CHECK(std::abs(visit.entries[0].sand - .225) < 1e-6 && std::abs(visit.entries[0].mud - .675) < 1e-6);
@@ -1198,12 +1200,19 @@ void testNativeShutdown() {
     s.begin(w, p, busy, ending);
     const auto start = s.report();
     CHECK(std::abs(start.pending - 2.45) < 1e-5);
+    CHECK(start.columns > 0 && std::abs(start.queued - .25 / 16) < 1e-7);
     rounds = 0;
     while (!s.flush(w, p, busy, ending)) {
         CHECK(++rounds <= Relief::lastPasses);
+        const auto active = s.report();
+        CHECK(active.columns > 0 && active.queued > 0 && active.queued <= start.queued);
         answer();
     }
     const auto done = s.report();
+    CHECK(done.columns == 0 && done.queued == 0 && done.pending > 2.44);
+    // The earlier quarter-millimeter cut can leave a rounding residual in its column.
+    CHECK(done.pendingCuts == std::max(0.f, -w.f[ACC][first + 3]) / 16);
+    CHECK(std::abs(done.pendingFills - 2.446) < 1e-5);
     const double written = done.fill - start.fill;
     CHECK(rounds == Relief::lastPasses && std::abs(written - .004) < 1e-5);
     s.saveSoil(w);
