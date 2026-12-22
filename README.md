@@ -1,309 +1,205 @@
 # RakErosion
 
-RakErosion is a client-side mod for Dirt Town. Flowing water wears away soft ground and settles it downstream. Rock,
-gravel, and ore stay. Erosion works on any map, including Workshop maps, because it reads each map's own ground, water,
-and materials.
+A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop it downstream, while rock, gravel, and ore stay put. It works on any map, Workshop maps included, because it reads the ground, water, and materials from the map itself.
 
-**The mod changes the terrain in your save.** Back up the save before you try it.
+**This mod changes the terrain in your save.** Back up the save before you try it.
 
-## Requirements
+Version 0.7.7 passes the offline tests, but I haven't tested how it handles soil between two saves in a live game.
+
+## What you need
 
 - Dirt Town, Steam build `27535554` (game ID `8bc760ee0dcf`). The mod stays inactive on any other build.
-- [Dirt Town Mod Loader](https://github.com/veilednet/DirtTownModLoader/releases) 4.1.0 or later, which supports that build. The mod was developed on
-  loader 4.0.6 with a patch for the build, and it hasn't been tested on 4.1.
+- [Dirt Town Mod Loader](https://github.com/veilednet/DirtTownModLoader/releases) 4.1.0 or later, which supports that build. I developed the mod on 4.0.6 with a patch for the build and haven't tested it on 4.1.
 - A CPU with AVX2.
-- Optional: an NVIDIA GPU, RTX 30 series or later, for the 25 cm solver.
-
-Version 0.7.7 passes the offline tests. Its handling of soil between two saves hasn't been tested in a live game.
+- Optional: an NVIDIA card, RTX 30 series or later, for the 25 cm solver. Without one you get the 1 m CPU solver.
 
 ## Install
 
-This repository contains source code only, so build the DLL first.
+There's no prebuilt DLL here, so you have to build it first.
 
 1. [Build the mod](#build-and-test).
 2. Close the game.
-3. In the `mods` folder next to `dirttown.exe`, create a folder named `rak_erosion`.
-4. Copy `mod\mod.toml` and `mod\rak_erosion.dll` into that folder.
+3. Make a `rak_erosion` folder in the `mods` folder next to `dirttown.exe`.
+4. Copy `mod\mod.toml` and `mod\rak_erosion.dll` into it.
 
-## Use it
+## Start and stop it
 
-1. Load a site.
-2. Press **Control+F9**. The first time on a map, the mod rebuilds the map's original ground in the background. On
-   Valley this takes about four minutes, and the game keeps its frame rate. The mod saves a copy in
-   `mod_configs\rak_erosion`, about 14 MB for Valley, so later visits load it in under a second.
-3. The mod reads the water and estimates the currents. On large maps this can take another minute.
-   After erosion starts, press **Control+F9** again to stop.
+Load a site and press **Control+F9**. Erosion starts off on every site, so you have to do this each time.
 
-**Erosion starts off on every site.** Press the erosion key to stop it. Stay on the site until the mod confirms
-that it has finished. It writes the largest changes first and waits for its co-op queue to drain. You can press
-the key again during settling to resume. Leaving early discards unwritten changes. The game saves changes that
-reached the ground.
+The first time on a map, the mod rebuilds the map's original ground in the background. On Valley that takes about four minutes, and the game keeps its frame rate. It saves a copy in `mod_configs\rak_erosion` (about 14 MB for Valley), so later visits load it in under a second. Then it reads the water and estimates the currents, which can take another minute on large maps.
 
-The river falls while the soil settles, so the ground can refuse a change that was planned for a bank that is now dry. The
-mod tries such a change twice, 10 seconds apart, and then ends. You can restart erosion to reuse the waiting soil.
+Press **Control+F9** again to stop, then **stay on the site until the mod says it has finished**. It writes the largest changes first and waits for its co-op queue to drain. If you leave early, you lose whatever it hasn't written. The game saves the changes that did reach the ground. If you change your mind while it's settling, press the key again to resume.
 
-### Choose a speed
+The river drops while the soil settles, so the ground can refuse a change that was meant for a bank that's now dry. The mod tries those twice, 10 seconds apart, and then ends. Start erosion again to reuse the waiting soil.
 
-To change the key or speed, edit `mod_configs\rak_erosion.ini`. You can also install
-[Mod Settings](https://github.com/DrRak72/dirt-town-mod-settings), press **Control+Insert** in a match, and select
-**RakErosion**.
+### Speed
 
-| Speed | What to expect |
+The key and the speed are in `mod_configs\rak_erosion.ini`. You can also install [Mod Settings](https://github.com/DrRak72/dirt-town-mod-settings), press **Control+Insert** in a match, and pick **RakErosion**.
+
+| Speed | What you get |
 | --- | --- |
-| 1 | Field-rate estimate for the soil. The closest setting to natural time. |
-| 20 (default) | Faster bed and bank changes while sand and mud still settle at their usual rates. |
-| 200 | Upper end of the normal carrying capacity. |
-| 201 to 10,000 | Time lapse. The amount each grain represents grows with speed, up to 50 times at 10,000. |
+| 1 | An estimate of real field rates. This is the closest to natural time. |
+| 20 (default) | Beds and banks change faster, but sand and mud still settle at their usual rates. |
+| 200 | The top of the normal carrying capacity. |
+| 201 to 10,000 | Time lapse. Each grain counts for more soil as you go up, 50 times as much at 10,000. |
 
-Speed affects erosion and transport capacity. The game still runs water and gravity in real time, so the high
-settings can change the channel before the water adjusts. They don't predict a specific number of years.
+Speed changes how much the water erodes and how much it can carry. The game still runs water and gravity in real time, so at high speeds the channel can change before the water catches up. Don't read the number as years.
 
-When you stop, sand and mud settle where the water carried them. At high speeds, the accelerated load can
-exceed the volume of the channel. The mod normally deposits up to half the water depth, or the unscaled share
-of the load if larger. Slowing down right before stopping keeps this rule for sediment already in transit.
+### What happens when you stop
 
-When you stop, an open river carries excess soil off the map. The mod checks for a wet path to an exit, including
-current across waterfalls. In a closed basin, it uses the space in the same pool first. It reports remaining
-suspended soil and skipped terrain changes separately. The game saves only the changes that reached the ground.
+Sand and mud settle wherever the water has carried them. At high speeds the water can be holding more than the channel has room for, so the mod normally deposits up to half the water depth, or the unscaled share of the load if that's larger. Slowing down right before you stop doesn't change that for soil that's already in the water.
 
-### Recycled soil
+In an open river, the excess goes off the map. The mod checks that there's a wet path to an exit, and current over a waterfall counts. In a closed basin, it uses up the space in the same pool first. It reports leftover suspended soil and skipped terrain changes separately.
 
-Springs that supply clean water forever cut every river down to gravel. With the `recycle` setting on (the default),
-soil that a river carries off the map returns in the water of the springs that feed that river.
+## Recycled soil
 
-- **The river still carves first.** The spring water picks up more soil as the bed wears down. After the bed is 4 m
-  under its original level, the water arrives with all the soil that the river's currents and eddies hold up.
-- **Soil returns only where the current can carry it.** Any extra waits, so it doesn't pile up at a spring.
-- **Piles don't keep growing.** Where the bed has risen more than about 0.5 m, the water upstream takes on only as much
-  soil as that stretch can pass along. A lake can still fill to its original water level. A bed worn 8 m deep
-  gets its soil anyway, so it doesn't wear down to gravel.
-- **Rivers keep their own soil.** The mod traces the water from each spring every 10 seconds. Rivers that meet
-  share their soil in proportion to the flow of their springs.
-- **Waiting soil lasts for one visit** in solo, host, and guest play. Switching erosion off and on preserves it in memory.
-  Leaving the site, changing player slots, or reloading the mod clears it, even if you reopen the same save.
-  The mod ignores `.soil` files from earlier versions and leaves them intact.
+Springs that put out clean water forever cut every river down to gravel. So with `recycle` on (the default), soil that a river carries off the map comes back in the water of the springs that feed that river.
 
-Waterfalls and the last stretch before the edge of the map can still wear down to the gravel line. Lakes and ponds
-keep the soil that settles in them. If you turn `recycle` off, the mod keeps collecting soil for later.
+The river still carves first. Spring water picks up more soil as the bed wears down, and once the bed is 4 m under its original level, the water arrives with all the soil that the river's currents and eddies hold up. Soil comes back only where the current can carry it. The rest waits, so it doesn't pile up at a spring.
 
-## What moves and what stays
+Piles don't keep growing either. Where the bed has risen more than about 0.5 m, the water upstream takes on only as much soil as that stretch can pass along. A lake can still fill to its original water level. A bed worn 8 m deep gets its soil anyway, so it doesn't wear down to gravel.
 
-- **Soil.** Water erodes dirt, topsoil, duff, sand, and clay. Sand erodes fastest. Native clay and clay packed
-  to 90% resist about three times as much shear as loose clay.
-- **Moraine.** Two-thirds washes away as fines. One-third stays behind as gravel. A 15 cm gravel cover
-  protects the remaining moraine.
-- **Hard and valuable material.** Rock, gravel, ore, quartz, asphalt, concrete, ice, and snow stay in place.
-  The mod checks stock material names even if a custom map changes their strength or price. It also protects
-  material whose price exceeds 100.
-- **Sediment.** Sand moves more slowly near the bed and tends to build bars. Silt and clay travel farther
-  and settle as dirt. When space permits, mixed deposits keep both materials in separate layers. A thin sheet
-  of pure mud stays mud even next to a thick sandbar. The game can move these materials by gravity.
-- **Roads.** Packing to 90% slows erosion to a tenth of the normal rate. Packed ground in the map's original
-  riverbeds wears at full speed. A causeway over 10 cm higher than the original bed still gets the benefit of
-  packing. Use gravel to protect a ford at bed level.
-- **Shorelines.** Scour follows the submerged columns. A current undercuts the part of the bank it touches.
-  The cut tapers inland. As a lake drains, a thin deposit follows the slope that was underwater before the
-  last trickle receded. If a column rejects a deposit, the load spreads into connected water. It tapers with
-  distance and stays submerged.
-- **Map edges.** Water can leave through open edges where the last column slopes outward. Erosion near
-  the exit follows the upstream grade, with a limit of 10% over the last eight flow cells.
-- **Falls.** A sudden drop over 30 cm can scour a pool at its foot and wear the step back upstream. The
-  added scour weakens as the pool approaches an estimated equilibrium depth.
-- **Drops under water.** Behind a drowned ridge or cliff, the bed right at the foot lies in slack water. The current
-  lands about six drop heights downstream and digs a pool there. The face itself wears back upstream.
-- **Rapids that end in a pool.** Fast, shallow water that runs into deep water makes a hydraulic jump, which stirs up
-  the bed under it.
-- **Bends.** The current corkscrews. It digs along the outer bank and builds a sandbar along the inner one. The tighter
-  the bend, the stronger the effect.
-- **Boulders, pillars, and wall ends.** Water that runs into an obstacle dives and digs a pit at its foot. How deep the
-  pit gets depends on the width of the obstacle and on the current.
-- **Corners and places where rivers meet.** Fast water that passes slow water rolls up into eddies that scour the bed
-  along the seam.
-- **Ripples and dunes.** The current piles loose sand into ripples and dunes, which slow the water. Fast water planes
-  them off again. They change the drag, but they're too small to show in the terrain.
+Each river keeps its own soil. The mod traces the water from every spring every 10 seconds, and rivers that meet split their soil by how much their springs flow.
+
+Waiting soil lasts for one visit, whether you're solo, hosting, or a guest. You can switch erosion off and on without losing it. Leaving the site, changing player slots, or reloading the mod clears it, even if you reopen the same save. If you have `.soil` files from an earlier version, the mod ignores them and leaves them alone.
+
+Waterfalls and the last stretch before the map edge can still wear down to the gravel line, and lakes and ponds keep the soil that settles in them. If you turn `recycle` off, the mod keeps collecting soil for later.
+
+## What erodes and what doesn't
+
+Dirt, topsoil, duff, sand, and clay all erode, sand fastest. Native clay and clay packed to 90% resist about three times as much shear as loose clay. Two-thirds of moraine washes away as fines and the other third stays behind as gravel. Once that gravel is 15 cm thick, it protects the moraine that's left.
+
+Rock, gravel, ore, quartz, asphalt, concrete, ice, and snow stay in place. The mod checks for the stock material names, so this holds even if a custom map changes their strength or price. Anything with a price over 100 is protected too.
+
+Sand moves more slowly near the bed and tends to build bars. Silt and clay travel farther and settle as dirt. When there's room, a mixed deposit keeps the two in separate layers, and a thin sheet of pure mud stays mud even next to a thick sandbar. The game can still move all of this by gravity.
+
+For roads, packing to 90% slows erosion to a tenth of the normal rate. The exception is the map's original riverbeds, where packed ground wears at full speed. A causeway more than 10 cm above the original bed still gets the benefit of packing. For a ford at bed level, use gravel.
+
+### What the water does
+
+- A current undercuts the part of the bank that it touches, and the cut tapers inland. As a lake drains, a thin deposit follows the slope that was underwater before the last trickle receded.
+- A sudden drop over 30 cm can dig a pool at its foot and wear the step back upstream. The digging weakens as the pool gets close to an estimated equilibrium depth.
+- Behind a drowned ridge or cliff, the bed right at the foot is in slack water. The current lands about six drop heights downstream and digs a pool there instead, and the face wears back upstream.
+- Rapids that run into deep water make a hydraulic jump, which stirs up the bed under it.
+- In a bend the current corkscrews. It digs along the outer bank and builds a sandbar along the inner one, more so in tighter bends.
+- Water that runs into a boulder, a pillar, or the end of a wall dives and digs a pit at its foot. How deep depends on how wide the obstacle is and on the current.
+- Fast water that passes slow water, at corners and where rivers meet, rolls up into eddies that scour the bed along the seam.
+- Loose sand piles into ripples and dunes, which slow the water until fast water planes them off. They change the drag, but they're too small to show in the terrain.
+
+If a column rejects a deposit, the load spreads into connected water. It tapers with distance and stays submerged.
+
+Water can leave through open map edges where the last column slopes outward. Erosion near the exit follows the upstream grade, up to 10% over the last eight flow cells.
 
 ## The gravel line
 
-Every map gets a gravel line 10 m under its original surface. Water never cuts deeper than that line. When a cut reaches
-it, up to 30 cm of the soil under the line becomes gravel, so the bed looks like gravel and stays put. Where the game's
-ground is only 10 m thick, the gravel fills the last 30 cm. The gravel replaces only soil. Ore and other
-protected material keep every centimeter.
+Water never cuts more than 10 m below a map's original surface. When a cut gets that deep, up to 30 cm of the soil under the line becomes gravel, so the bed looks like gravel and stays put. (Where the game's ground is only 10 m thick, the gravel fills the last 30 cm.) It replaces only soil. Ore and other protected material keep every centimeter.
 
-Gravel, rock, and ore that are closer to the surface stop a cut sooner, and so does the gravel that moraine leaves
-behind. Many riverbeds come covered in gravel, so they stay where they are.
+Gravel, rock, or ore closer to the surface stops a cut sooner, and so does the gravel that moraine leaves behind. Many riverbeds come covered in gravel, so they stay where they are.
 
-Up to version 0.2.4, the line was 0.3 m under original rivers and 1 m under everything else. Water cuts through the
-gravel beds that those versions left.
+The original surface and rivers come from the map file, so the line stays where it is even if someone has dug channels or moved water. The mod saves the original river mask next to the ground copy. If yours is from before 0.7.0, the mod recalculates it once in the background.
 
-The map file supplies the original surface and rivers. The gravel line follows that surface even if someone
-has dug channels or moved water. The mod saves the original river mask next to the ground copy. Version 0.7.0
-recalculates older masks once in the background with the new flow model.
-
-## How the model works
-
-With `gpu = 1` (the default), CUDA computes flow and sediment transport at 25 cm. Each flow cell
-corresponds to one terrain column. A CPU worker handles bed changes. The GPU processes up to
-eight substeps per batch on a low-priority stream so rendering can run between batches.
-The game supplies a depth survey every 2 game seconds. In deep water
-the solver moves the upper 4 m and includes the whole water column in the pressure head. Currents carry
-momentum around turns using a [staggered grid](https://www.mdpi.com/2311-5521/5/3/149). Manning friction
-uses both velocity components, so rotating a straight river doesn't change the drag.
-
-The model computes a separate erosion threshold for each exposed soil. The [wetted bank face](https://www.hec.usace.army.mil/software/hec-ras/documentation/HEC-RAS_BSTEM_Technical_Reference%26Users_Manual.pdf#page=31)
-sets the area subject to lateral erosion. The force on the bed follows the square of the current's speed. The next
-section describes what turbulence adds to it. All faces draw from the same soil supply. Vertical scour per bed
-update is limited to 5% of local water depth, following the approach of the [Delft3D-FLOW DzMax parameter](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf#page=397).
-Water can respond to the new channel before the next cut.
-
-Sand settles at 3 cm/s and the combined mud class at 1 mm/s. The rate depends on the concentration in excess
-of what the current can carry. In still water, the suspended fraction after time `t` is
-`exp(-settlingSpeed * t / depth)`. The model uses a simplified [settling flux](https://www.hec.usace.army.mil/confluence/rasdocs/d2sd/ras2dsedtr/6.1/model-description/deposition).
-
-The model represents mobile sand as 0.25 mm quartz grains. The [Rouse number](https://www.hec.usace.army.mil/confluence/rasdocs/rassed1d/1d-sediment-transport-technical-reference-manual/bed-change/rouse-diffusion-method)
-compares the settling speed with turbulent mixing. The [HEC-RAS 2D sediment manual](https://www.hec.usace.army.mil/software/hec-ras/documentation/HEC-RAS%202D%20Sediment%20Technical%20Reference%20Manual-v6.4.1.pdf#page=36)
-describes the Greimann suspended fraction, van Rijn-Wu bed speed and Soulsby-Whitehouse threshold for loose
-grains. The mod uses the modeled bed stress as an estimate of the stress on grains. It combines travel times
-near the bed and in suspension. The [horizontal diffusion coefficient](https://www.hec.usace.army.mil/confluence/rasdocs/d2sd/ras2dsedtr/6.0/model-description/total-load-transport-equation/horizontal-diffusion-coefficients)
-uses half the shared water depth times shear velocity, with an allowance for mixing from the numerical scheme.
-Only the suspended share of sand mixes sideways with the water. When a current runs diagonally, part of
-the load can cross two connected faces in a single flow step. This keeps the grid from spreading a plume
-too far sideways. The effect is strongest in straight diagonal streams. Some extra spreading remains
-between the eight grid directions.
-
-Set `gpu = 0` before starting erosion to use the 1 m CPU solver. The mod also uses it if CUDA
-can't start or the map exceeds the memory budget. If CUDA fails during a run, the CPU continues
-at 25 cm to preserve the water and sediment. Check `modloader.log` for the active solver.
-Changing resolution leaves existing terrain intact, including patterns from previous runs.
-
-Only the 1 m path converts the mean change in each flow cell to a profile on the game's 25 cm columns.
-It adapts [piecewise parabolic reconstruction](https://mom6.readthedocs.io/en/main/PPM.html) to preserve volume
-and match adjacent profiles. It follows sloping beds and blends the sand share across cell edges. When you stop,
-it places deposits in passes of up to 12 cm on average, with a 15 cm maximum per column per pass.
-
-If a player's edit exposes rock before a cut arrives, the mod subtracts the canceled load from the water or
-estimated export. The log compares the volume cut with the sum of deposited, suspended, exported, and
-pending soil. For this comparison, pending soil counts unwritten fills minus unwritten cuts.
-
-### Turbulence, bends, and sand waves
-
-The flow solver knows only the mean current over the depth. The following parts add what the mean hides. Each one follows
-published measurements or the equations of an established model:
-
-- **Gusts.** The force on the bed swings around its mean, so erosion starts at about half of the soil's threshold. The
-  curve comes from
-  [van Prooijen and Winterwerp (2010)](https://repository.tudelft.nl/file/File_ef137a2e-2952-4b8d-91aa-a921540c6380).
-- **Drops under water.** The current leaves the bed where the drop is steeper than about
-  [10 to 17 degrees](https://esurf.copernicus.org/articles/11/575/2023/esurf-11-575-2023.pdf). The mean force behind the
-  drop follows [measurements behind a step](https://tmbwg.github.io/turbmodels/Backstep_validation/cf.exp.dat). The
-  [Scour Manual](https://open.rijkswaterstaat.nl/publish/pages/100681/157326_001.pdf) (equation 3.6) gives the
-  turbulence and how it fades.
-- **Hydraulic jumps.** 7% of the head that the jump loses becomes turbulence at the bed. That matches the near-bed
-  measurements of Liu, Rajaratnam, and Zhu (2004), as [replotted in a later paper](https://arxiv.org/abs/2605.05585).
-- **Seams.** The eddies between fast and slow water grow with the square of the difference in speed. Their strength at
-  the bed comes from the simulations of
-  [Cheng and Constantinescu (2021)](https://doi.org/10.1017/jfm.2021.254). Friction on the bed stops the eddies of a
-  weak seam.
-- **Bends.** The corkscrew uses the secondary flow equations of the
-  [Delft3D-FLOW manual](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf), section 9.6. It slants
-  the force at the bed inward and carries fast water outward. Sand on a side slope rolls downhill by the formula of
-  Talmon and others (1995), which limits how steep the bar gets.
-- **Obstacles.** The extra force and the depth of the pit follow the pier equations 7.39 and 7.1 in
-  [HEC-18](https://web.archive.org/web/2020id_/https://www.fhwa.dot.gov/engineering/hydraulics/pubs/hif12003.pdf), fifth edition.
-- **Ripples and dunes.** Their height comes from
-  [van Rijn (2007)](https://www.coastalwiki.org/traits/Bedforms_and_roughness). The roughness that they add matches the
-  Manning values that the
-  [USGS](https://www.scdot.org/business/technicalPDFs/hydraulic/FHWA%20%20Version%20of%20WSP%202339.pdf) gives for sand
-  channels.
-- **Walls.** Friction on the banks slows the water in a narrow slot, as Manning's hydraulic radius does.
-
-Turbulence also lifts more soil into the water, up to 20% of the water's volume at the normal carrying capacity.
-
-### Soil mechanics at 25 cm
-
-The CPU worker moves soil downhill after each flow calculation. Gravity can move an unstable
-slope in still water. Where a current mobilizes grains, some material rolls downhill even on
-gentler slopes. Neighboring columns share the space available in the water. The worker
-subtracts each transfer from its source and adds the same volume and sand fraction at the toe.
-A coating thinner than 1 cm can slide with its substrate. The coating moves first.
-
-The mod estimates saturation from water on the bed and against the bank. Active soil wets
-with a 10-second time constant and drains with a 90-second time constant in simulation time.
-Saturation reduces friction and cohesive strength. Exposed tips have less lateral support.
-Packed or clay-rich soil resists failure more than loose deposits. After the toe wets, a
-connected wedge up to three columns (75 cm) inland can slide into the same wet channel.
-A gap, locked column or resistant layer interrupts that path. If the tip dries before a
-planned cut arrives, the writer checks the surrounding water again. A loss of contact
-can retry on the next flow update. Locked ground and rejected edits retain their safeguards.
-
-### Limits
-
-These are approximate rules for a height field. The mod uses soil erosion thresholds as a
-proxy for cohesion. It doesn't solve groundwater flow, track overhangs, or persist moisture
-when you stop erosion. It limits downhill movement to 25 cm per source per update.
-The game handles larger bank failures and the visible water.
-The mod estimates currents, groups different grain sizes together, and speeds up bed change for play. A stream
-narrower than a flow cell has less detail in its velocity than in its shoreline. Each terrain column holds
-four layers. If sand and dirt already occupy the top two slots of a full column, both strata can grow in place.
-Where only one material fits, a deposit can take the surface soil's material. The mod has
-no field calibration for individual maps. In [measurements](https://www.engr.psu.edu/ce/hydro/hill/publications/jhe_06.pdf),
-the mean force under a hydraulic jump's roller nearly vanishes, but not in the mod. The pit in front of a pillar reaches
-about half the depth that HEC-18 gives at speed 200, and a quarter at speed 20. HEC-18 gives an upper bound for bridge
-design.
-Stopping forces settling and estimates the excess export from open rivers.
-Recycled soil is a rule for play. It stands in for the hills upstream of the map.
+Up to 0.2.4, the line was 0.3 m under original rivers and 1 m under everything else. Water cuts through the gravel beds that those versions left.
 
 ## Co-op
 
-Run it on one game in a session, as the host or as a guest.
+Run it on one game in the session, either the host's or a guest's.
 
-The game sends up to 222 changed columns per player ten times a second. The mod limits its outstanding changes
-to one send and reserves space separately in each player's queue. It gives digging priority during bursts.
-If the connection can't keep up, the usual 2 cm write threshold rises to 10 cm, and the blocks that have waited
-the longest go first. The river then wears down along its whole length, but slower than in a solo game. The mod pauses writes during
-a disconnect. An empty send queue confirms that the game sent the changes. It can't confirm a remote save.
+The game sends up to 222 changed columns per player ten times a second. The mod limits its outstanding changes to one send, reserves space in each player's queue, and lets digging go first during bursts. If the connection can't keep up, the 2 cm write threshold rises to 10 cm and the blocks that have waited the longest go first. The river still wears down along its whole length, just slower than in solo. Writes pause during a disconnect.
 
-Every 30 seconds, `modloader.log` shows the columns sent, the longest queue, and any blocks that the game dropped.
-In an earlier live test, the host sent a returning guest the eroded terrain. Whether those changes survive a
-host save and reload still needs a test.
+An empty send queue means that the game sent the changes. It doesn't mean that the other game saved them. Every 30 seconds, `modloader.log` shows the columns sent, the longest queue, and any blocks that the game dropped.
 
-## Developer check
-
-Add `self test = 1` to `mod_configs\rak_erosion.ini` to start erosion 10 seconds into each solo site. When the
-original ground is ready, the log compares it with the live ground, digs a test patch, checks that the rebuild ignores
-the dig, and restores the patch. Remove the line afterward.
+In an earlier live test, the host sent a returning guest the eroded terrain. I haven't tested whether those changes survive a host save and reload.
 
 ## Build and test
 
-Install Visual Studio 2022 or later with the **Desktop development with C++** workload. From the repository root in
-PowerShell, build the DLL:
+You need Visual Studio 2022 or later with the **Desktop development with C++** workload. From the repository root in PowerShell, build the DLL:
 
 ```powershell
 .\build.bat
 ```
 
-Build the DLL and run the tests:
+To build it and run the tests:
 
 ```powershell
 .\build.bat test
 ```
 
-The build uses the CUDA toolkit at `CUDA_PATH` when available. It targets `sm_86` and links
-the static runtime. The CUDA tests require a compatible GPU and driver. They compare CPU and
-GPU flow, flood expansion, and recovery after a simulated failure. Set `EROSION_CPU=1` for a
-CPU-only build. Both builds test repeated cuts and deposits on a sloping 25 cm bed.
+If you have the CUDA toolkit, the build finds it through `CUDA_PATH`, targets `sm_86`, and links the static runtime. Set `EROSION_CPU=1` for a CPU-only build.
 
-The tests cover bank saturation and drainage,
-gravity in still water, downhill transport, protected wedges, thin and mixed deposits, a diagonal
-sandbar, drying shorelines, sediment conservation, a dam break in four directions, flow along five bearings,
-momentum transport, plume width at six angles, grain sorting, settling rates, simultaneous cuts and fills at
-the gravel line, speed changes, blocked writes, and soil that returns to the springs. The `eddies` test compares gusts,
-sand roughness, a narrow slot, a drowned drop, a hydraulic jump, a pillar, and two mirrored bends with published values.
-It also checks that a straight river stays wide, that eddies never create soil, and that the number of threads doesn't
-change the result. A 512 by 512 column fixture runs the mod and its threads for 20 simulated minutes in solo, guest, and host modes. Separate runs
-cover three minutes at speed 10,000, an obstructed outlet, sediment isolation across visits in all three modes, and the last co-op
-send. The co-op tests compare the players' terrain byte for byte.
+The CUDA tests need a compatible GPU and driver. They compare CPU and GPU flow, flood expansion, and recovery after a simulated failure. The other tests cover:
 
-## Third-party code
+- A dam break in four directions, flow along five bearings, momentum transport, and plume width at six angles.
+- Sediment conservation, grain sorting, settling rates, saturation and drainage, downhill transport, gravity in still water, protected wedges, and thin or mixed deposits.
+- Awkward cases, such as drying shorelines, a diagonal sandbar, repeated cuts and deposits on a sloping 25 cm bed, cuts and fills at the gravel line at the same time, speed changes, blocked writes, and soil that returns to the springs.
 
-The `third_party/veil-sdk` folder contains headers from [Dirt Town Mod Loader](https://github.com/veilednet/DirtTownModLoader), under the MIT license
-in that folder.
+The `eddies` test compares gusts, sand roughness, a narrow slot, a drowned drop, a hydraulic jump, a pillar, and two mirrored bends with published values. It also checks that a straight river stays wide, that eddies never create soil, and that the number of threads doesn't change the result.
+
+There's also a 512 by 512 column site that runs the mod and its threads for 20 simulated minutes as solo, guest, and host. Separate runs cover three minutes at speed 10,000, an obstructed outlet, soil staying separate between visits in all three modes, and the last co-op send. The co-op tests compare the players' terrain byte for byte.
+
+To check it in the real game, add `self test = 1` to `mod_configs\rak_erosion.ini`. Erosion then starts 10 seconds into each solo site. When the original ground is ready, the mod logs how it compares with the live ground, digs a test patch, checks that the rebuild ignores the dig, and restores the patch. Remove the line when you're done.
+
+## How it works
+
+This part is for anyone who wants to know where the numbers come from. You don't need it to play.
+
+There are two solvers. With `gpu = 1` (the default), CUDA computes flow and sediment transport at 25 cm, one flow cell per terrain column, and a CPU worker handles bed changes. The GPU runs up to eight substeps per batch on a low-priority stream so that rendering can run between batches.
+
+With `gpu = 0`, the mod uses the 1 m CPU solver. Set it before you start erosion. The mod also uses that solver if CUDA can't start or the map is over the memory budget. If CUDA fails during a run, the CPU continues at 25 cm to keep the water and sediment. `modloader.log` says which solver is active. Changing resolution leaves the existing terrain alone, and that includes any patterns from earlier runs.
+
+### Flow
+
+The game supplies a depth survey every 2 game seconds. In deep water, the solver moves the upper 4 m and counts the whole water column in the pressure head. Currents carry momentum around turns on a [staggered grid](https://www.mdpi.com/2311-5521/5/3/149). Manning friction uses both velocity components, so rotating a straight river doesn't change the drag.
+
+### Erosion and settling
+
+Each exposed soil gets its own erosion threshold. The force on the bed follows the square of the current's speed, plus what turbulence adds. The [wetted bank face](https://www.hec.usace.army.mil/software/hec-ras/documentation/HEC-RAS_BSTEM_Technical_Reference%26Users_Manual.pdf#page=31) sets how much area can erode sideways, and all faces draw from the same soil. Each bed update can scour down by at most 5% of the local water depth, which follows the [Delft3D-FLOW DzMax parameter](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf#page=397). The water can respond to the new channel before the next cut.
+
+Sand settles at 3 cm/s, and silt and clay settle together at 1 mm/s. The rate depends on how much more the water is carrying than the current can hold. In still water, the fraction still suspended after time `t` is `exp(-settlingSpeed * t / depth)`. The model uses a simplified [settling flux](https://www.hec.usace.army.mil/confluence/rasdocs/d2sd/ras2dsedtr/6.1/model-description/deposition).
+
+Mobile sand is 0.25 mm quartz grains. The [Rouse number](https://www.hec.usace.army.mil/confluence/rasdocs/rassed1d/1d-sediment-transport-technical-reference-manual/bed-change/rouse-diffusion-method) compares their settling speed with turbulent mixing. The Greimann suspended fraction, van Rijn-Wu bed speed, and Soulsby-Whitehouse threshold for loose grains are all in the [HEC-RAS 2D sediment manual](https://www.hec.usace.army.mil/software/hec-ras/documentation/HEC-RAS%202D%20Sediment%20Technical%20Reference%20Manual-v6.4.1.pdf#page=36). The mod uses its bed stress as an estimate of the stress on grains, and it combines travel times near the bed and in suspension.
+
+Only the suspended share of the sand mixes sideways with the water. The [horizontal diffusion coefficient](https://www.hec.usace.army.mil/confluence/rasdocs/d2sd/ras2dsedtr/6.0/model-description/total-load-transport-equation/horizontal-diffusion-coefficients) is half the shared water depth times shear velocity, with an allowance for the mixing that the numerical scheme adds. When a current runs diagonally, part of the load can cross two connected faces in one flow step. Otherwise the grid would spread a plume too far sideways, mostly in straight diagonal streams. Some extra spreading remains between the eight grid directions.
+
+The 1 m solver has one more step, because it has to turn the mean change in each flow cell into a profile on the game's 25 cm columns. It adapts [piecewise parabolic reconstruction](https://mom6.readthedocs.io/en/main/PPM.html) to preserve volume and match adjacent profiles, follows sloping beds, and blends the sand share across cell edges. When you stop, it places deposits in passes of up to 12 cm on average, with a 15 cm maximum per column per pass.
+
+If a player's edit exposes rock before a cut arrives, the mod subtracts the canceled load from the water or the estimated export. The log compares the volume cut with everything deposited, suspended, exported, and pending. Pending here means unwritten fills minus unwritten cuts.
+
+### Turbulence, bends, and sand waves
+
+The flow solver knows only the mean current over the depth, so the mod adds what the mean hides. Each piece follows published measurements or the equations of an established model.
+
+- The force on the bed swings around its mean, so erosion starts at about half of the soil's threshold. The curve comes from [van Prooijen and Winterwerp (2010)](https://repository.tudelft.nl/file/File_ef137a2e-2952-4b8d-91aa-a921540c6380).
+- At an underwater drop, the current leaves the bed where the drop is steeper than about [10 to 17 degrees](https://esurf.copernicus.org/articles/11/575/2023/esurf-11-575-2023.pdf). The mean force behind it follows [measurements behind a step](https://tmbwg.github.io/turbmodels/Backstep_validation/cf.exp.dat). Equation 3.6 in the [Scour Manual](https://open.rijkswaterstaat.nl/publish/pages/100681/157326_001.pdf) gives the turbulence and how it fades.
+- A hydraulic jump turns 7% of the head that it loses into turbulence at the bed. That matches the near-bed measurements of Liu, Rajaratnam, and Zhu (2004), as [replotted in a later paper](https://arxiv.org/abs/2605.05585).
+- Eddies between fast and slow water grow with the square of the difference in speed. Their strength at the bed comes from the simulations of [Cheng and Constantinescu (2021)](https://doi.org/10.1017/jfm.2021.254). Friction on the bed stops the eddies of a weak seam.
+- Bends use the secondary flow equations in section 9.6 of the [Delft3D-FLOW manual](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf). The corkscrew slants the force at the bed inward and carries fast water outward. Sand on a side slope rolls downhill by the formula of Talmon and others (1995), which limits how steep the bar gets.
+- For obstacles, the extra force and the depth of the pit follow pier equations 7.39 and 7.1 in [HEC-18](https://web.archive.org/web/2020id_/https://www.fhwa.dot.gov/engineering/hydraulics/pubs/hif12003.pdf), fifth edition.
+- The height of ripples and dunes comes from [van Rijn (2007)](https://www.coastalwiki.org/traits/Bedforms_and_roughness). The roughness that they add matches the Manning values that the [USGS](https://www.scdot.org/business/technicalPDFs/hydraulic/FHWA%20%20Version%20of%20WSP%202339.pdf) gives for sand channels.
+- Friction on the banks slows the water in a narrow slot, as Manning's hydraulic radius does.
+
+Turbulence also lifts more soil into the water, up to 20% of the water's volume at the normal carrying capacity.
+
+### Slopes and banks
+
+After each flow calculation, the CPU worker moves soil downhill. An unstable slope can slide even in still water, and where a current is moving grains, some of them roll downhill on gentler slopes too. Neighboring columns share the space available in the water. Whatever leaves one column arrives at the toe with the same volume and sand fraction. A coating thinner than 1 cm can slide with the soil under it, and the coating goes first.
+
+Wet soil is weaker. The mod estimates saturation from the water on the bed and against the bank. Active soil wets with a 10-second time constant and drains with a 90-second one, both in simulation time. Saturation reduces friction and cohesive strength, and exposed tips have less support from the side. Packed or clay-rich soil resists failure more than loose deposits do.
+
+After the toe wets, a connected wedge up to three columns (75 cm) inland can slide into the same wet channel. A gap, a locked column, or a resistant layer interrupts it. If the tip dries before a planned cut arrives, the mod checks the surrounding water again, and it can retry on the next flow update. Locked ground and rejected edits keep their safeguards.
+
+### Limits
+
+These are approximate rules for a height field, and the mod speeds up bed change for play. It isn't calibrated against field data for individual maps.
+
+- Soil erosion thresholds stand in for cohesion. The mod doesn't solve groundwater flow or track overhangs, and it forgets moisture when you stop.
+- Soil moves downhill by at most 25 cm per source per update. The game handles larger bank failures and the water that you see.
+- Currents are estimates, and different grain sizes are grouped together. A stream narrower than a flow cell has less detail in its velocity than in its shoreline.
+- Each terrain column holds four layers. If sand and dirt already occupy the top two slots of a full column, both can grow in place. Where only one fits, a deposit can take the surface soil's material.
+- In [measurements](https://www.engr.psu.edu/ce/hydro/hill/publications/jhe_06.pdf), the mean force under a hydraulic jump's roller nearly vanishes. In the mod it doesn't.
+- The pit in front of a pillar reaches about half the depth that HEC-18 gives at speed 200, and a quarter at speed 20. HEC-18 is an upper bound for bridge design.
+- Stopping forces the soil to settle, and the excess that leaves an open river is an estimate.
+- Recycled soil is a rule for play. It stands in for the hills upstream of the map.
+
+## License
+
+RakErosion is under the [MIT license](LICENSE). The headers in `third_party/veil-sdk` are from [Dirt Town Mod Loader](https://github.com/veilednet/DirtTownModLoader) and have their own MIT license in that folder.
