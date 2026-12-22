@@ -75,9 +75,9 @@ inline float withdraw(World& w, int i, float amount) {
 // A pipe, newly placed road or receding shoreline can close a column after the solver
 // scheduled a deposit. Let nearby water take the excess in proportion to its free depth.
 template <class Available> void redirect(World& w, int i, Available available) {
-    // Search one connected reach, nearest water first. A full cell can pass
-    // grains downstream. Neither a dry divide nor a block edge is a drain.
-    constexpr int reach = 8, width = 2 * reach + 1;
+    // A whole block of full columns can refuse a mixed deposit. Search
+    // up to two blocks along connected water, nearest free space first.
+    constexpr int reach = 16, width = 2 * reach + 1;
     struct Place { int x, y, index; float room, distance, placed; };
     Place queue[width * width];
     bool seen[width][width]{};

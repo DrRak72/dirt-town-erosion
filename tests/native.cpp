@@ -51,7 +51,7 @@ void sedimentCycles(Ground& g, float initial, bool tracked, bool separateCuts) {
         w.f[Z][i] = bed[id].height();
         w.f[ACC][i] -= made;
     };
-    float expected = initial;
+    const float expected = initial;
     std::vector<std::pair<float, int>> work;
     for (int cycle = 0; cycle < 10; ++cycle) {
         const double priorSand = g.sandFilled, priorFill = g.filled;
@@ -74,8 +74,8 @@ void sedimentCycles(Ground& g, float initial, bool tracked, bool separateCuts) {
             Strata layers;
             CHECK(layers.from(bed[id]) && layers.n > 1);
             if (!pass) CHECK(layers.id[layers.n - 1] == (expected > .5f ? Sand : Dirt));
-            // Control scour depth so each layer can receive its own survey.
-            const float cut = separateCuts ? layers.t[layers.n - 1] : spot.room;
+            // First cut the thickness of the top seam, then resurvey the remainder.
+            const float cut = separateCuts && !pass ? layers.t[layers.n - 1] : spot.room;
             w.f[H][i] = water[id] = cut / scourFraction;
             w.f[TE][i] = w.f[TAU][i] = 20;
             plan(w, p);
@@ -84,18 +84,14 @@ void sedimentCycles(Ground& g, float initial, bool tracked, bool separateCuts) {
             CHECK(near(w.f[ACC][i], -cut));
             write();
         }
-        // A single cut samples just the surface. Two cuts sample each
-        // stock material in proportion to its thickness.
-        if (!tracked) {
-            const float sand = g.materials.soil[Sand].sandy, dirt = g.materials.soil[Dirt].sandy;
-            expected = separateCuts ? expected * sand + (1 - expected) * dirt : (expected > .5f ? sand : dirt);
-        }
+        // The rock cannot supply sand. Neither restarting nor cutting through
+        // both fractions in one pass may change the mixture.
         CHECK(near(bed[id].height(), 1) && near(w.f[DEP][i], 0) && near(w.f[DEPS][i], 0));
         CHECK(near(w.f[S][i] + w.f[M][i], load) && !w.exported(i));
         CHECK(near(w.f[S][i], load * expected) && near(w.f[M][i], load * (1 - expected)));
     }
     std::printf("  10 cycles, %s, %s, sand %.2f%% to %.2f%%, total %.8f m3\n",
-                tracked ? "tracked" : "reclassified", separateCuts ? "per layer" : "whole deposit",
+                tracked ? "tracked" : "reloaded", separateCuts ? "per layer" : "whole deposit",
                 initial * 100, w.f[S][i] / load * 100, (w.f[S][i] + w.f[M][i]) * p.dx * p.dx);
 }
 }  // namespace
@@ -223,7 +219,7 @@ int main() {
             CHECK(layers.from(bed[j]) && layers.n > 0 && layers.id[layers.n - 1] == Sand);
             CHECK(std::abs(bed[j].height() - original[j] + 7.913f) < .0002f);
         }
-    for (float initial : {0.f, .25f, .75f})
+    for (float initial : {0.f, .25f, .75f, 1.f})
         for (bool tracked : {true, false})
             for (bool separate : {false, true}) sedimentCycles(g, initial, tracked, separate);
     std::puts("native columns: passed");

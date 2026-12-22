@@ -4,7 +4,7 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.8.4 adds a performance test that leaves terrain unchanged. It builds on [phiresky's contributions](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing in a live game and on AMD and Intel GPUs.
+Version 0.8.5 reads settled mud and sand from the terrain when you reload a save. It builds on [phiresky's contributions](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing in a live game and on AMD and Intel GPUs.
 
 ## What you need
 
@@ -113,7 +113,11 @@ The model treats ordinary dirt as 25% sand, topsoil as 20%, and clay as 5%. The 
 
 To see how much sand actually reached the ground, look for `Terrain deposits` in `mods/modloader.log`. It counts successful deposits across all four layers, including soil that later washes away again.
 
-The solver remembers the sand fraction of loose deposits while it runs. After a restart, it sees the game's material layers again. A layer of settled mud stored as dirt can then supply 25% sand. Repeatedly losing that history can change the mixture even when the total soil volume stays the same.
+The solver remembers the mixture while it runs. When you restart erosion or load a save, it reads the dirt and sand layers on the current site. Where the bed has risen past the original surface, the solver counts settled dirt as mud and measures the sand fraction by layer thickness. A partial cut removes both fractions in proportion. The mod checks the exposed ground again before forecasting a deeper cut.
+
+This works from the terrain that the game saved or the host sent. It needs no save ID or separate sediment file. It can't recover the original mixture of soil that older versions already converted to sand.
+
+The game doesn't record who placed a layer. Player fill can look like river sediment. In an excavation, the mod treats the exposed seam of bare, unpacked dirt or sand as sorted material. It uses the ordinary soil mixture at the original grade, where the terrain cache rounds heights to the nearest millimeter. A merged layer can hide the exact boundary between a deposit and native soil.
 
 For roads, packing to 90% slows erosion to a tenth of the normal rate. The exception is the map's original riverbeds, where packed ground wears at full speed. A causeway more than 10 cm above the original bed still gets the benefit of packing. For a ford at bed level, use gravel.
 
@@ -128,7 +132,7 @@ For roads, packing to 90% slows erosion to a tenth of the normal rate. The excep
 - Fast water that passes slow water, at corners and where rivers meet, rolls up into eddies that scour the bed along the seam.
 - Loose sand piles into ripples and dunes, which slow the water until fast water planes them off. They change the drag, but they're too small to show in the terrain.
 
-If a column rejects a deposit, the load spreads into connected water. It tapers with distance and stays submerged.
+If a column rejects a deposit during shutdown, the mod looks for space through up to 16 connected wet cells. It tries nearby water first and keeps the sand and mud together. A dry divide stops the search.
 
 Water can leave through open map edges where the last column slopes outward. Erosion near the exit follows the upstream grade, up to 10% over the last eight flow cells.
 
@@ -180,7 +184,9 @@ The `eddies` test compares gusts, sand roughness, a narrow slot, a drowned drop,
 
 There's also a 512 by 512 column site that runs the mod and its threads for 20 simulated minutes as solo, guest, and host. Separate runs cover three minutes at speed 10,000, an obstructed outlet, soil staying separate between visits in all three modes, and the last co-op send. The co-op tests compare the players' terrain byte for byte. The `diagnostic` case checks for zero terrain writes and unchanged waiting soil in all three roles.
 
-The native column test measures sand and mud over 10 deposition and erosion cycles, both with and without deposit history. The water tests compare an open waterfall with a blocked crest and feed the solver fresh or frozen depth readings. They run at 25 cm on the CPU and each GPU backend in the build. A frozen survey can sustain an artificial current after a pond should have drained. The mod reads water depth from the game and has no direct indication that the game has stopped updating a block. Its own DirectCompute tile skipping is separate.
+The native column test checks that the sand fraction stays constant over 10 deposition and erosion cycles, both with and without deposit history. The `reload` site test switches between two sets of saved columns on the same map as solo, host, and guest. It checks both grid sizes and reuses the player slot, site address, and map cache.
+
+The water tests compare an open waterfall with a blocked crest and feed the solver fresh or frozen depth readings. They run at 25 cm on the CPU and each GPU backend in the build. A frozen survey can sustain an artificial current after a pond should have drained. The mod reads water depth from the game and has no direct indication that the game has stopped updating a block. Its own DirectCompute tile skipping is separate.
 
 If your computer can run both GPU solvers, you can time them against each other:
 
@@ -252,7 +258,7 @@ These are approximate rules for a height field, and the mod speeds up bed change
 - Soil erosion thresholds stand in for cohesion. The mod doesn't solve groundwater flow or track overhangs, and it forgets moisture when you stop.
 - Soil moves downhill by at most 25 cm per source per update. The game handles larger bank failures and the water that you see.
 - Currents are estimates, and different grain sizes are grouped together. A stream narrower than a flow cell has less detail in its velocity than in its shoreline.
-- Each terrain column holds four layers. If sand and dirt already occupy the top two slots of a full column, both can grow in place. Where only one fits, a deposit can take the surface soil's material.
+- Each terrain column holds four layers. If sand and dirt already occupy the top two slots of a full column, both can grow in place. Otherwise a full column refuses a load it can't represent. With just one free slot or a very thin deposit, the larger fraction can still take the whole layer.
 - In [measurements](https://www.engr.psu.edu/ce/hydro/hill/publications/jhe_06.pdf), the mean force under a hydraulic jump's roller nearly vanishes. In the mod it doesn't.
 - The pit in front of a pillar reaches about half the depth that HEC-18 gives at speed 200, and a quarter at speed 20. HEC-18 is an upper bound for bridge design.
 - Stopping forces the soil to settle, and the excess that leaves an open river is an estimate.

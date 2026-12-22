@@ -734,6 +734,11 @@ class Session {
                 w.f[TC][i] = p.threshold;
                 w.f[MIX][i] = p.mix;
                 w.f[LAG][i] = p.lag;
+                // A tracked deposit can span the original grade. Its measured
+                // depth takes precedence over the estimate from saved layers,
+                // but never over a hard floor or a player's excavation.
+                if (w.f[DEP][i] > 0 && p.available > p.room)
+                    p.room = std::max(p.room, std::min(p.available, w.f[DEP][i] - acc));
                 w.f[ZMIN][i] = p.z - p.room;
                 w.f[SHUT][i] = p.shut;
                 w.f[SAND][i] = p.sandy;

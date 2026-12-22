@@ -180,12 +180,43 @@ struct Look {
     float lag{};                // Gravel cover on a mix.
     float room{};               // How far water can lower the surface.
     bool mix{};
+    float available{};          // Physical limit before stopping at a change of composition.
 };
+
+// The game's saved layers already separate settled mud (dirt) from sand.
+// Read only the exposed cap, down to the original surface or a different
+// material. The map cache rounds original heights to the nearest millimeter.
+struct Deposit {
+    float depth{}, sand{};
+    float layer[4]{};  // Thickness from each exposed stratum. A buried seam stays untouched.
+};
+
+inline Deposit deposit(const Cell& c, const Strata& s, const Materials& m, float ground) {
+    Deposit d;
+    if (!s.n || !std::isfinite(ground) || m.fine < 0 || m.fine == m.sand) return d;
+    float raised = s.height(c.base) - ground;
+    if (raised <= thin) {
+        // A refilled cut can still sit in a trench. A loose, bare surface
+        // can be reworked soil. Only use the exposed seam here. A deeper
+        // seam could be the native bed, even when it's also dirt or sand.
+        if (raised >= -thin || c.packing == 65535 || c.data || ((c.material[0] | c.material[1]) & 0xe0)) return d;
+        raised = s.t[s.n - 1];
+    }
+    for (int k = s.n - 1; k >= 0 && raised > 0; --k) {
+        if (s.id[k] != m.fine && s.id[k] != m.sand) break;
+        const float part = d.layer[k] = std::min(raised, s.t[k]);
+        d.depth += part;
+        if (s.id[k] == m.sand) d.sand += part;
+        raised -= part;
+    }
+    return d;
+}
 
 // `ground` is the column's original height. A surface at or under it is native ground. `river` marks the bed of one of
 // the map's own rivers. Maps come with those beds packed solid, so packing slows water there only on soil that stands
 // more than `bedDepth` over the bed, such as a packed causeway. Fresh deposits that thick are loose anyway.
-inline Look look(const Cell& c, const Materials& m, float line, float ground = -INFINITY, bool river = false, float shear = INFINITY) {
+inline Look look(const Cell& c, const Materials& m, float line, float ground = -INFINITY, bool river = false,
+                 float shear = INFINITY, bool survey = false) {
     Look out;
     Strata s;
     if (!s.from(c)) return out;
@@ -212,17 +243,38 @@ inline Look look(const Cell& c, const Materials& m, float line, float ground = -
     // A mix stops giving way once its gravel cover reaches `armor`.
     if (i >= 0 && m.kind(s.id[i]) == Kind::Mix && gives(m.soil[s.id[i]].threshold))
         out.room += std::min(s.t[i], (armor - out.lag) / coarse) * (1 - coarse);
-    out.room = std::max(0.f, std::min(out.room, out.top - line));
+    out.available = out.room = std::max(0.f, std::min(out.room, out.top - line));
+    // Limit the forecast to the material it actually sampled. The writer
+    // can still honor an earlier cut when a new seam has appeared.
+    if (survey && out.room > 0 && !out.mix) {
+        const auto d = deposit(c, s, m, ground);
+        if (d.depth > 0) {
+            out.sandy = std::clamp(d.sand / d.depth, 0.f, 1.f);
+            out.room = std::min(out.room, d.depth);
+        }
+    }
     return out;
 }
 
+inline Look surveySoil(const Cell& c, const Materials& m, float line, float ground, bool river) {
+    return look(c, m, line, ground, river, INFINITY, true);
+}
+
 // Lower the surface by up to `drop`, splitting any mix. Returns the drop made. The column changes only on success.
-inline float cut(Cell& c, const Materials& m, float line, float drop) {
+inline float cut(Cell& c, const Materials& m, float line, float drop, float ground = -INFINITY) {
     Strata s;
     if (!std::isfinite(line) || !s.from(c)) return 0;
     const float start = s.height(c.base);
     drop = std::min(drop, start - line);
     if (!(drop > 1e-5f)) return 0;
+    const auto d = deposit(c, s, m, ground);
+    // The solver takes both fractions in proportion. Leave that same
+    // mixture on the ground if the game saves between two partial cuts.
+    if (d.sand > 0 && d.sand < d.depth && drop < d.depth) {
+        const float fraction = drop / d.depth;
+        for (int k = 0; k < s.n; ++k) s.t[k] -= d.layer[k] * fraction;
+        drop = 0;
+    }
     for (int guard = 0; guard < 8 && drop > 1e-5f && s.n; ++guard) {
         int i = s.n - 1;
         const bool covered = i > 0 && s.id[i] == m.gravel && s.t[i] < armor && m.kind(s.id[i - 1]) == Kind::Mix;
@@ -275,12 +327,25 @@ inline float cut(Cell& c, const Materials& m, float line, float drop) {
     return made;
 }
 
+// With no free slot, a mixed bar can grow in place. A single exposed
+// material can accept only its own fraction. Otherwise a full column of
+// sand could turn an entire muddy load into more sand.
+inline bool fits(const Strata& s, const Materials& m, float sandShare) {
+    if (s.n < 4) return true;
+    if (m.kind(s.id[3]) != Kind::Fine) return false;
+    if (sandShare < 0 || m.sand < 0 || m.fine == m.sand) return true;
+    if (s.id[3] == m.sand) return s.id[2] == m.fine || sandShare == 1;
+    if (s.id[3] == m.fine) return s.id[2] == m.sand || sandShare == 0;
+    return false;
+}
+
 // A profile supplies a sand fraction and a preferred surface. A direct
 // fill without a profile supplies only one material.
 inline float fill(Cell& c, const Materials& m, float rise, int material = -1, float sandShare = -1) {
     Strata s;
     if (material < 0) material = m.fine;
     if (material < 0 || material >= 32 || m.kind(material) != Kind::Fine || !(rise > thin) || !s.from(c)) return 0;
+    if (!fits(s, m, sandShare)) return 0;
     const float start = c.height();
     const bool blend = sandShare >= 0 && sandShare <= 1 && m.sand >= 0 && m.fine >= 0 && m.sand != m.fine &&
                        (material == m.sand || material == m.fine);
@@ -328,11 +393,11 @@ inline constexpr float damp = .01f;       // Water deeper than this counts when 
 
 // Exclude full columns before distributing a deposit. Otherwise one low, unwritable column can
 // absorb the whole plan and stall deposits across the cell. Adjacent identical layers share a slot.
-inline float fillRoom(const Cell& c, const Materials& m, float available) {
+inline float fillRoom(const Cell& c, const Materials& m, float available, float sandShare = -1) {
     if (!(available > thin)) return 0;
     Strata s;
     if (!s.from(c)) return 0;
-    if (s.n == 4 && m.kind(s.id[3]) != Kind::Fine) return 0;
+    if (!fits(s, m, sandShare)) return 0;
     return std::min(available, 10.f);
 }
 
@@ -483,9 +548,10 @@ struct Patch {
                     if (!(mobility[i] > 0)) room[i] = 0;
                 }
             } else {
-                if (wet) room[i] = fillRoom(column[i], m, std::min(depth[i], level - column[i].height()));
+                const float share = profile ? profile->sandShare : -1;
+                if (wet) room[i] = fillRoom(column[i], m, std::min(depth[i], level - column[i].height()), share);
                 else if ((wetted & (1 << i)) && (!profile || std::isfinite(level)))
-                    room[i] = fillRoom(column[i], m, level - column[i].height());
+                    room[i] = fillRoom(column[i], m, level - column[i].height(), share);
                 if (profile) room[i] = std::min(room[i], profile->limit);
             }
             total += room[i];
@@ -499,7 +565,7 @@ struct Patch {
         for (int i = 0; i < 16; ++i) {
             if (plan[i] <= 0) continue;
             const int type = profile && m.sand >= 0 && (profile->sand & (1 << i)) ? m.sand : material;
-            const float d = down ? -cut(column[i], m, line[i], plan[i])
+            const float d = down ? -cut(column[i], m, line[i], plan[i], original[i])
                                  : fill(column[i], m, plan[i], type, profile ? profile->sandShare : -1.f);
             changed[i] = d != 0;
             at(i) += d;

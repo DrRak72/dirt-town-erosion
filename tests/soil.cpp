@@ -58,6 +58,42 @@ int main() {
         none.add(2, "sand", false, false, 1, 0);
         CHECK(none.sand == 2);
     }
+    // A native bed, settled mud, loose sand, and a player-placed hard
+    // cover all have to be distinguishable using just this saved column.
+    {
+        Cell bed = column({{Ore, 1}, {Dirt, 1}});
+        bed.packing = 65535;
+        const auto read = [&](const Cell& c) { return surveySoil(c, m, 95, 102, false); };
+        CHECK(near(read(bed).sandy, .25f));
+        Cell bar = bed;
+        CHECK(near(fill(bar, m, .0625f, Dirt, .25f), .0625f));
+        CHECK(near(read(bar).room, .0625f) && near(read(bar).sandy, .25f));
+        CHECK(near(cut(bar, m, 95, .03125f, 102), .03125f));
+        CHECK(near(read(bar).room, .03125f) && near(read(bar).sandy, .25f));
+        CHECK(near(total(bar, Ore), 1) && near(total(bar, Sand), .0078125f));
+        CHECK(near(cut(bar, m, 95, .03125f, 102), .03125f));
+        CHECK(near(read(bar).room, 1) && near(read(bar).sandy, .25f));
+        // Merged dirt has no seam. Only the height actually added is mud.
+        CHECK(near(fill(bed, m, .0625f, Dirt, 0), .0625f));
+        CHECK(near(read(bed).room, .0625f) && read(bed).sandy == 0);
+        CHECK(near(fill(bed, m, .0625f, Sand, 1), .0625f));
+        CHECK(near(read(bed).sandy, .5f));
+        Cell cover = column({{Ore, 1}, {Dirt, 1.1}, {Gravel, .1}});
+        CHECK(read(cover).room == 0);
+        // Dirt in a cut can settle well short of the original surface.
+        Cell pit = column({{Rock, 1}});
+        pit.packing = 65535;
+        CHECK(near(fill(pit, m, .125f, Dirt, 0), .125f));
+        CHECK(read(pit).sandy == 0 && near(read(pit).room, .125f));
+        CHECK(near(cut(pit, m, 95, .0625f, 102), .0625f));
+        CHECK(read(pit).sandy == 0 && near(read(pit).room, .0625f));
+        // A saturated column must refuse a muddy load it would have to
+        // turn into sand. The caller can find another place to put it.
+        Cell full = column({{Ore, 1}, {Rock, 1}, {Clay, .2}, {Sand, .5}});
+        const auto before = full;
+        CHECK(!fill(full, m, .04f, Dirt, 0) && !std::memcmp(&full, &before, sizeof full));
+        CHECK(!fillRoom(full, m, .04f, 0) && fillRoom(full, m, .04f, 1) > 0);
+    }
     // Native clay holds against 16 Pa. Clay dug up and dumped holds against 4.7, unless it is rolled.
     {
         Cell c = column({{Rock, 1}, {Clay, 1}});

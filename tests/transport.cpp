@@ -682,6 +682,21 @@ void blockedChannel() {
     CHECK(std::abs(w.f[ACC][i + 1] - .01f) < 1e-6);
     CHECK(std::abs(w.f[DEPS][i + 2] - .07f) < 1e-6 && w.f[ACC][i - 2] == 0);
     CHECK(std::abs(w.soil() - .08) < 1e-6);
+
+    // A reach of full columns can refuse mixed sediment. Pass through
+    // two wet blocks to the next free column without changing the load.
+    Channel river(40);
+    const int origin = river.at(20, 10);
+    river.f[ACC][origin] = river.f[DEP][origin] = .08f;
+    river.f[DEPS][origin] = .02f;
+    for (int k = 0; k <= 16; ++k) {
+        river.f[SEEN][origin + k] = .2f;
+        if (k < 16) river.f[SHUT][origin + k] = noFill;
+    }
+    redirect(river, origin, [](int) { return true; });
+    CHECK(std::abs(river.f[ACC][origin + 16] - .08f) < 1e-6f);
+    CHECK(std::abs(river.f[DEPS][origin + 16] - .02f) < 1e-6f);
+    CHECK(std::abs(river.soil() - .08) < 1e-6);
 }
 
 void drySurvey() {

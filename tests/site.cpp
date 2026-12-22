@@ -620,6 +620,82 @@ void startup() {
     check(0, false);
 }
 
+// Reuse the map cache, slot, site pointer, column addresses and surface
+// heights. Only the saved layers distinguish the two worlds.
+void reloadDeposits() {
+    Materials m;
+    CHECK(m.read(site));
+    constexpr float lift = .0625f;
+    // Test a flat bed exactly and a sloping bed at the cache's precision.
+    const auto save = [&](float sand, int x) {
+        std::array<Cell, 16> cells;
+        for (int k = 0; k < 16; ++k) {
+            auto& c = cells[k];
+            c = untouched[at(k / 4, x + k % 4)];
+            CHECK(std::abs(fill(c, m, lift, sand > .5f ? Sand : Dirt, sand) - lift) < 1e-5f);
+        }
+        return cells;
+    };
+    for (int k = 0; k < 16; ++k) untouched[at(k / 4, k % 4)].base = 15;
+    const auto mud = save(0, 0), bar = save(.75f, 0);
+    const auto slopeMud = save(0, 4), slopeBar = save(.75f, 4);
+    for (const char* mode : {"solo", "host", "guest"}) {
+        player = std::string(mode) == "guest" ? 2 : 0;
+        session_ = online = std::string(mode) != "solo";
+        for (bool native : {false, true}) {
+            values["gpu"] = native ? "1" : "0";
+            for (bool other : {false, true, false}) {
+                const auto& saved = other ? bar : mud;
+                const auto& slope = other ? slopeBar : slopeMud;
+                for (int k = 0; k < 16; ++k) {
+                    ground[at(k / 4, k % 4)] = saved[k];
+                    ground[at(k / 4, 4 + k % 4)] = slope[k];
+                }
+                if (online) {
+                    net.open(player == 0, N, blocksAcross, blocksAcross * blocksAcross);
+                    net.join(player ? 0 : 1, player != 0, 0, ground);
+                }
+                // The regular site test is built without either GPU backend.
+                // Exercise its native survey too, before a solver is needed.
+#ifndef RAK_EROSION_GPU
+                if (native) {
+                    turn();
+                    on = true;
+                    session = std::make_unique<Session>(site, player, engine, Recipe{}, saves, visitSoil, true);
+                } else
+#endif
+                {
+                    key = true;
+                    turn();
+                }
+                CHECK(on && session && session->player == player && visitSoil.entries.empty());
+                const auto deadline = GetTickCount64() + 10000;
+                while (session->stage == Stage::Rebuilding) {
+                    CHECK(GetTickCount64() < deadline);
+                    Sleep(1);
+                    turn();
+                }
+                CHECK(session->stage == Stage::Scanning);
+                Sample sample;
+                const auto& g = session->live();
+                CHECK(g.native == native);
+                g.inspect(0, 0, sample);
+                const auto& surface = sample.spot[0];
+                CHECK(std::abs(surface.sandy - (other ? .75f : 0.f)) < 1e-4f);
+                CHECK(std::abs(surface.room - lift) < 1e-5f);
+                const auto& angled = sample.spot[g.native ? 4 : 1];
+                CHECK(std::abs(angled.room - lift) <= .00051f);
+                CHECK(std::abs(angled.room * angled.sandy - lift * (other ? .75f : 0.f)) < 1e-5f);
+                CHECK(writes == 0);
+                visitSoil.entries.push_back({-1, -1, 99, 101});
+                leaving(site);
+                CHECK(!session && visitSoil.entries.empty());
+            }
+            std::printf("  %s, %s, mud to 75%% sand to mud, no waiting soil\n", mode, native ? "25 cm" : "1 m");
+        }
+    }
+}
+
 void diagnostic(const std::vector<Cell>& first) {
     values["self test"] = "1";  // This normally digs and restores a live patch.
     values["speed"] = "200";
@@ -1011,13 +1087,20 @@ void testNativeShutdown() {
     std::vector<int> busy(s.ground.blocks()), ending;
     std::deque<Sample> replies;
 
-    // When a live survey leaves only 2 cm of a 10 cm coating, retain its 25% sand share.
+    // Only 2 cm of a 10 cm deposit rises past the original grade.
+    // The solver knows the actual depth until the player digs it away.
     const int patch = w.at(0, 0);
     w.f[DEP][patch] = .10f;
     w.f[DEPS][patch] = .025f;
     auto& survey = s.inbox.emplace_back();
     survey.detail = true;
     survey.spot[0].room = .02f;
+    survey.spot[0].available = .40f;
+    s.take(w, replies, busy, 1);
+    CHECK(w.f[DEP][patch] == .10f && w.f[DEPS][patch] == .025f);
+    auto& dug = s.inbox.emplace_back();
+    dug.detail = true;
+    dug.spot[0].room = dug.spot[0].available = .02f;
     s.take(w, replies, busy, 1);
     CHECK(std::abs(w.f[DEP][patch] - .02f) < 1e-6f && std::abs(w.f[DEPS][patch] - .005f) < 1e-6f);
     s.inbox.emplace_back().detail = true;
@@ -1170,7 +1253,7 @@ int main(int count, char** words) {
     if (count < 2) {
         // Run the sites in parallel and print their output in order.
         std::vector<FILE*> runs;
-        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet", "native", "startup", "diagnostic"})
+        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet", "native", "startup", "diagnostic", "reload"})
             runs.push_back(_popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r"));
         bool good = true;
         for (FILE* f : runs) {
@@ -1184,6 +1267,7 @@ int main(int count, char** words) {
     }
     const std::string mode = words[1];
     if (mode == "startup") std::puts("Ground reconstruction and cache checks");
+    else if (mode == "reload") std::puts("Saved deposit composition");
     else if (mode == "diagnostic") std::puts("Solver only");
     else if (mode == "native") std::puts("native shutdown");
     else if (mode == "packet") std::puts("co-op final send");
@@ -1206,6 +1290,7 @@ int main(int count, char** words) {
     Tick(site);
     CHECK(!on && !session && !writes);
     if (mode == "startup") startup();
+    else if (mode == "reload") reloadDeposits();
     else if (mode == "diagnostic") diagnostic(first);
     else if (mode == "solo") solo(*water, first);
     else if (mode == "packet") receding(), bend(), lastPacket();

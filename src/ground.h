@@ -28,6 +28,7 @@ struct Spot {
     EditHold shut;
     float edge{};  // On the map's edge: the slope at which water leaves.
     std::vector<Portion> portions;
+    float available{};  // Depth to the hard floor, including any measured deposit.
 };
 // One 8x8 group of flow cells. The game locks and sends 32x32 groups of columns.
 struct Sample {
@@ -169,24 +170,26 @@ struct Ground {
         const bool stuck = locked(block);
         cells(block, [&](int k, int r, int c) {
             const size_t cell = size_t(r) * frame.cols + c;
-            float z = 0, rate = 0, threshold = INFINITY, lag = 0, room = 0, sandy = 0;
+            float z = 0, rate = 0, threshold = INFINITY, lag = 0, room = 0, sandy = 0, available = 0;
             Portion part[16];
             int types = 0, mix = 0;
             const bool river = inRiver(r, c);
             if (native) {
                 const float height = column[cell].height();
                 if (!std::isfinite(height)) return;
-                const auto l = look(thaw(column[cell], materials, (*original)[cell]), materials, line(uint32_t(cell)),
-                                    (*original)[cell], river);
+                const auto l = surveySoil(thaw(column[cell], materials, (*original)[cell]), materials, line(uint32_t(cell)),
+                                          (*original)[cell], river);
                 s.spot[k] = {height, l.room > 0 ? l.rate : 0, l.threshold, l.lag, l.room, l.sandy, l.mix,
                              shutUntil[cell].state(now, stuck), exit(r, c)};
+                s.spot[k].available = l.available;
                 return;
             }
             const int n = columns(r, c, [&](int, uint32_t i) {
-                const auto l = look(thaw(column[i], materials, (*original)[i]), materials, line(i), (*original)[i], river);
+                const auto l = surveySoil(thaw(column[i], materials, (*original)[i]), materials, line(i), (*original)[i], river);
                 z += column[i].height();
                 if (!(l.rate > 0 && l.room > 0)) return;
                 rate += l.rate, room += l.room, sandy += l.sandy * l.rate;
+                available += l.available;
                 threshold = std::min(threshold, l.threshold);
                 int j = 0;
                 while (j < types && (part[j].threshold != l.threshold || part[j].sandy != l.sandy || part[j].mix != l.mix)) ++j;
@@ -198,6 +201,7 @@ struct Ground {
             auto& spot = s.spot[k];
             spot = {z / n, rate / n, types ? threshold : 0, mix ? lag / mix : 0, room / n, types ? sandy / rate : .25f, mix > 0,
                     shutUntil[cell].state(now, stuck), exit(r, c)};
+            spot.available = available / n;
             if (types > 1) {
                 for (int j = 0; j < types; ++j) part[j].weight /= rate;
                 spot.portions.assign(part, part + types);
@@ -403,7 +407,7 @@ struct Ground {
             const float floor = line(i);
             const float shear = !shape.failurePath && shape.shear > 0 ? shape.shear : INFINITY;
             const auto soil = look(next, materials, floor, (*original)[i], inRiver(r, c), shear);
-            if (!cut(next, materials, floor, std::min(-amount, soil.room))) return 0;
+            if (!cut(next, materials, floor, std::min(-amount, soil.room), (*original)[i])) return 0;
         } else {
             // A delayed deposit can settle on the receding shore up to its last wet level.
             const float room = water > .002f ? water : nativeShore[i] - height;
