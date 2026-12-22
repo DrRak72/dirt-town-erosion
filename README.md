@@ -4,7 +4,7 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.8.3 includes [phiresky's contributions](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing in a live game and on AMD and Intel GPUs.
+Version 0.8.4 adds a performance test that leaves terrain unchanged. It builds on [phiresky's contributions](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing in a live game and on AMD and Intel GPUs.
 
 ## What you need
 
@@ -49,6 +49,22 @@ At 60%, the worker aims to spend at most 60% of each work and pause cycle on GPU
 DirectCompute reuses unchanged inputs and skips empty 8 by 8 tiles. Water reaching a tile boundary wakes its neighbor before the next substep. The worker submits short bursts and reads the flood boundary once per batch of up to eight substeps. It uses GPU timestamps to adjust the pauses. When timestamps are unavailable, it uses elapsed time.
 
 Look in `mods/modloader.log` for the budget, frame times, and time spent pausing. DirectCompute also logs how many bursts returned valid timestamps, how much data stayed on the GPU, and the percentage of tiles skipped at batch ends. GPU work overlaps the worker's wait time, so don't add the two timings.
+
+### Compare frame rates
+
+Set `solver only = 1` in `mod_configs\rak_erosion.ini` or enable **Solver only** in Mod Settings. The setting takes effect the next time you start erosion. Check for the **Solver only** message before testing. The default is off.
+
+In this mode, the mod surveys the map, estimates currents, and calculates erosion and deposition. Predictions stay in memory. The mod skips terrain writes, co-op edits, and the developer test dig. It leaves the visit's waiting soil alone. Press **Control+F1** again to discard the predictions without settling them. The map and river caches still work.
+
+To compare runs, keep the camera, graphics settings, power limit, speed, and GPU budget the same. Use a copy of your save for the full run.
+
+1. With erosion off, let the game settle for 30 seconds and record the frame rate.
+2. Start with **Solver only** enabled. After startup finishes, run for 60 seconds and stop.
+3. Reload the same starting save. Disable **Solver only**, start erosion, and repeat the measurement. **This run changes terrain.** Stay on the site until shutdown finishes.
+
+Compare the `Performance` lines in `mods/modloader.log`. They report the version, mode, backend, grid spacing, average FPS, frame time, simulated seconds, columns written, and time in the terrain writer. The averages cover the running stage since startup. A zero baseline means the mod had too few frames to estimate it. The writer timing excludes the game's later work to update and draw the terrain.
+
+The first comparison measures the cost of surveying and simulating. The second estimates the extra cost of applying changes. Keep the runs short because the solver limits pending cuts and fills, while full erosion changes the ground and water.
 
 ### Speed
 
@@ -96,6 +112,8 @@ Sand moves more slowly near the bed and tends to build bars. Silt and clay trave
 The model treats ordinary dirt as 25% sand, topsoil as 20%, and clay as 5%. The rest travels as mud. Sand settles 30 times faster than mud, so you can see a lot of it even in a river that cuts through dirt. In a test with 1 m of still water and a load of ordinary dirt, the first two seconds of settling left a deposit that was about 91% sand. Most of the mud was still in the water.
 
 To see how much sand actually reached the ground, look for `Terrain deposits` in `mods/modloader.log`. It counts successful deposits across all four layers, including soil that later washes away again.
+
+The solver remembers the sand fraction of loose deposits while it runs. After a restart, it sees the game's material layers again. A layer of settled mud stored as dirt can then supply 25% sand. Repeatedly losing that history can change the mixture even when the total soil volume stays the same.
 
 For roads, packing to 90% slows erosion to a tenth of the normal rate. The exception is the map's original riverbeds, where packed ground wears at full speed. A causeway more than 10 cm above the original bed still gets the benefit of packing. For a ford at bed level, use gravel.
 
@@ -160,7 +178,9 @@ Other tests cover the following cases.
 
 The `eddies` test compares gusts, sand roughness, a narrow slot, a drowned drop, a hydraulic jump, a pillar, and two mirrored bends with published values. It also checks that a straight river stays wide, that eddies never create soil, and that the number of threads doesn't change the result.
 
-There's also a 512 by 512 column site that runs the mod and its threads for 20 simulated minutes as solo, guest, and host. Separate runs cover three minutes at speed 10,000, an obstructed outlet, soil staying separate between visits in all three modes, and the last co-op send. The co-op tests compare the players' terrain byte for byte.
+There's also a 512 by 512 column site that runs the mod and its threads for 20 simulated minutes as solo, guest, and host. Separate runs cover three minutes at speed 10,000, an obstructed outlet, soil staying separate between visits in all three modes, and the last co-op send. The co-op tests compare the players' terrain byte for byte. The `diagnostic` case checks for zero terrain writes and unchanged waiting soil in all three roles.
+
+The native column test measures sand and mud over 10 deposition and erosion cycles, both with and without deposit history. The water tests compare an open waterfall with a blocked crest and feed the solver fresh or frozen depth readings. They run at 25 cm on the CPU and each GPU backend in the build. A frozen survey can sustain an artificial current after a pond should have drained. The mod reads water depth from the game and has no direct indication that the game has stopped updating a block. Its own DirectCompute tile skipping is separate.
 
 If your computer can run both GPU solvers, you can time them against each other:
 

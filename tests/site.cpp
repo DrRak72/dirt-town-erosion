@@ -620,6 +620,85 @@ void startup() {
     check(0, false);
 }
 
+void diagnostic(const std::vector<Cell>& first) {
+    values["self test"] = "1";  // This normally digs and restores a live patch.
+    values["speed"] = "200";
+    for (const char* mode : {"solo", "host", "guest"}) {
+        leaving(site);
+        values["solver only"] = "1";
+        player = std::string(mode) == "guest" ? 2 : 0;
+        session_ = online = std::string(mode) != "solo";
+        if (online) {
+            net.open(player == 0, N, blocksAcross, blocksAcross * blocksAcross);
+            net.join(player ? 0 : 1, player != 0, 0, ground);
+        }
+        for (int i = 0; i < 605; ++i) turn();
+        CHECK(!on && !session && !writes);
+        visitSoil = {123, {{-1, -1, 2., 3.}}};
+        begin();
+        CHECK(session->solverOnly);
+#ifdef RAK_EROSION_GPU
+        CHECK(session->live().native && session->backend > 0);
+#endif
+        // Changing settings mid-run must never enable writes, even on fallback.
+        values["solver only"] = "0";
+        readSettings();
+        if (!online) {
+            session->backend = -1;
+            turn();
+            CHECK(on && session && session->solverOnly);
+            for (int i = 0; session->stage != Stage::Running; ++i) {
+                CHECK(i < 2000000);
+                turn();
+                if (i % 60 == 0) Sleep(1);
+            }
+        }
+        // Supply fixed frame intervals independent of how fast the test machine is.
+        for (int k = 0; k <= 100; ++k) session->recordFrame(1000 + 20 * k);
+        const auto deadline = GetTickCount64() + 30000;
+        while (session->report().simulated < 12) {
+            CHECK(GetTickCount64() < deadline);
+            for (int i = 0; i < 12; ++i) turn();
+            Sleep(1);
+        }
+        const auto t = session->report();
+        CHECK(t.active > 0 && t.pending > 0 && t.cut == 0 && t.fill == 0);
+        CHECK(!session->link.pending() && !session->columnsWritten && !session->writeMs);
+        CHECK(session->frames == 100 && session->frameTime == 2000);
+        key = true;
+        turn();
+        CHECK(!on && !session && !writes && !stoppingCards);
+        CHECK(!std::memcmp(first.data(), ground.data(), ground.size() * sizeof(Cell)));
+        CHECK(visitSoil.key == 123 && visitSoil.entries.size() == 1);
+        CHECK(visitSoil.entries[0].sand == 2 && visitSoil.entries[0].mud == 3);
+        if (online) CHECK(!net.players[0].received);
+        std::printf("  %s, predicted %.3f m3, no changes or co-op sends\n", mode, t.pending);
+    }
+    int summaries = 0;
+    for (const auto& line : logs) {
+        CHECK(line.find("Self-test") == std::string::npos);
+        if (line.find("Performance ") == 0 && line.find("50.0 FPS") != std::string::npos) {
+            CHECK(line.find("solver only") != std::string::npos && line.find("0 columns written") != std::string::npos);
+            ++summaries;
+        }
+    }
+    CHECK(summaries >= 3);
+    values.erase("self test");
+    values.erase("solver only");
+    leaving(site);
+    session_ = online = false;
+    player = 0;
+    begin();
+    CHECK(!session->solverOnly);
+    const auto deadline = GetTickCount64() + 30000;
+    for (int i = 0; !writes; ++i) {
+        CHECK(GetTickCount64() < deadline);
+        turn();
+        if (i % 12 == 0) Sleep(1);
+    }
+    CHECK(session->columnsWritten && session->writeMs > 0);
+}
+
 void solo(Water& water, const std::vector<Cell>& first) {
     begin();
     CHECK(shown[2]);
@@ -1091,7 +1170,7 @@ int main(int count, char** words) {
     if (count < 2) {
         // Run the sites in parallel and print their output in order.
         std::vector<FILE*> runs;
-        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet", "native", "startup"})
+        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet", "native", "startup", "diagnostic"})
             runs.push_back(_popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r"));
         bool good = true;
         for (FILE* f : runs) {
@@ -1105,6 +1184,7 @@ int main(int count, char** words) {
     }
     const std::string mode = words[1];
     if (mode == "startup") std::puts("Ground reconstruction and cache checks");
+    else if (mode == "diagnostic") std::puts("Solver only");
     else if (mode == "native") std::puts("native shutdown");
     else if (mode == "packet") std::puts("co-op final send");
     else std::printf("%s, %d minutes\n", mode.c_str(), mode == "fastest" || mode == "refused" ? 3 : mode == "edge" || mode == "recycle" ? 5 : 20);
@@ -1126,6 +1206,7 @@ int main(int count, char** words) {
     Tick(site);
     CHECK(!on && !session && !writes);
     if (mode == "startup") startup();
+    else if (mode == "diagnostic") diagnostic(first);
     else if (mode == "solo") solo(*water, first);
     else if (mode == "packet") receding(), bend(), lastPacket();
     else if (mode == "guest") guest(*water);

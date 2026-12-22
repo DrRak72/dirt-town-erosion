@@ -22,6 +22,82 @@ template <class T> void table(size_t offset, std::vector<T>& v, size_t stride = 
     put(offset, GameList{uintptr_t(v.data()), n, n});
 }
 bool near(float a, float b) { return std::abs(a - b) < 1e-5f; }
+
+// Repeatedly settle and recover the same load over bare rock. The column
+// cannot supply extra soil, so any change in the sand share is measurable.
+void sedimentCycles(Ground& g, float initial, bool tracked, bool separateCuts) {
+    constexpr int r = 4, c = 4, id = r * width + c;
+    // Use enough shear and acceleration for water depth to limit each cut.
+    constexpr float load = .0625f, speed = 10000;
+    Params p = defaults(speed);
+    p.dx = g.frame.dx;
+    bed[id] = Cell{0, 0, 0, 0, {Rock}, {1}};
+    original[id] = 1;
+    World w(8, 8);
+    const int i = w.at(r, c);
+    w.f[Z][i] = 1;
+    w.f[H][i] = water[id] = 2;
+    w.f[S][i] = load * initial;
+    w.f[M][i] = load - w.f[S][i];
+    w.prime();
+    refresh(w, false);
+    const auto write = [&] {
+        Relief shape;
+        shape.sample(w, i, false, true);
+        uint32_t columns[16]{};
+        int written = 0;
+        const float made = g.change(r, c, w.f[ACC][i], shape, columns, written);
+        CHECK(written == 1 && columns[0] == id && near(made, w.f[ACC][i]));
+        w.f[Z][i] = bed[id].height();
+        w.f[ACC][i] -= made;
+    };
+    float expected = initial;
+    std::vector<std::pair<float, int>> work;
+    for (int cycle = 0; cycle < 10; ++cycle) {
+        const double priorSand = g.sandFilled, priorFill = g.filled;
+        w.f[H][i] = water[id] = 2;
+        CHECK(std::abs(drop(w, p) - load) < 1e-5);
+        write();
+        CHECK(near(bed[id].height(), 1 + load));
+        CHECK(std::abs(g.filled - priorFill - load * p.dx * p.dx) < 1e-6);
+        CHECK(std::abs((g.sandFilled - priorSand) / (g.filled - priorFill) - expected) < 1e-4);
+        // A fresh solver sees the stock layers but has no loose deposit record.
+        if (!tracked) w.f[DEP][i] = w.f[DEPS][i] = 0;
+        for (int pass = 0; pass < 2 && !near(bed[id].height(), 1); ++pass) {
+            Sample survey;
+            g.inspect(0, 0, survey);
+            const auto& spot = survey.spot[r * 8 + c];
+            w.f[K][i] = spot.rate * speed;
+            w.f[TC][i] = spot.threshold;
+            w.f[SAND][i] = spot.sandy;
+            w.f[ZMIN][i] = spot.z - spot.room;
+            Strata layers;
+            CHECK(layers.from(bed[id]) && layers.n > 1);
+            if (!pass) CHECK(layers.id[layers.n - 1] == (expected > .5f ? Sand : Dirt));
+            // Control scour depth so each layer can receive its own survey.
+            const float cut = separateCuts ? layers.t[layers.n - 1] : spot.room;
+            w.f[H][i] = water[id] = cut / scourFraction;
+            w.f[TE][i] = w.f[TAU][i] = 20;
+            plan(w, p);
+            soften(w, p);
+            settle(w, p, work);
+            CHECK(near(w.f[ACC][i], -cut));
+            write();
+        }
+        // A single cut samples just the surface. Two cuts sample each
+        // stock material in proportion to its thickness.
+        if (!tracked) {
+            const float sand = g.materials.soil[Sand].sandy, dirt = g.materials.soil[Dirt].sandy;
+            expected = separateCuts ? expected * sand + (1 - expected) * dirt : (expected > .5f ? sand : dirt);
+        }
+        CHECK(near(bed[id].height(), 1) && near(w.f[DEP][i], 0) && near(w.f[DEPS][i], 0));
+        CHECK(near(w.f[S][i] + w.f[M][i], load) && !w.exported(i));
+        CHECK(near(w.f[S][i], load * expected) && near(w.f[M][i], load * (1 - expected)));
+    }
+    std::printf("  10 cycles, %s, %s, sand %.2f%% to %.2f%%, total %.8f m3\n",
+                tracked ? "tracked" : "reclassified", separateCuts ? "per layer" : "whole deposit",
+                initial * 100, w.f[S][i] / load * 100, (w.f[S][i] + w.f[M][i]) * p.dx * p.dx);
+}
 }  // namespace
 
 int main() {
@@ -147,5 +223,8 @@ int main() {
             CHECK(layers.from(bed[j]) && layers.n > 0 && layers.id[layers.n - 1] == Sand);
             CHECK(std::abs(bed[j].height() - original[j] + 7.913f) < .0002f);
         }
+    for (float initial : {0.f, .25f, .75f})
+        for (bool tracked : {true, false})
+            for (bool separate : {false, true}) sedimentCycles(g, initial, tracked, separate);
     std::puts("native columns: passed");
 }

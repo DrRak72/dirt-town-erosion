@@ -33,7 +33,7 @@ if defined GPU (
 )
 cl %FLAGS% /W4 tests\transport.cpp /Fe:build\transport.exe || exit /b 1
 build\transport.exe || exit /b 1
-cl %FLAGS% /W4 tests\eddies.cpp /Fe:build\eddies.exe || exit /b 1
+cl %FLAGS% /W4 tests\eddies.cpp %GPU% /Fe:build\eddies.exe /link %CUDALIB% || exit /b 1
 build\eddies.exe || exit /b 1
 cl %FLAGS% /W4 tests\recycle.cpp /Fe:build\recycle.exe || exit /b 1
 build\recycle.exe || exit /b 1

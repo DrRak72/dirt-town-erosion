@@ -1,5 +1,5 @@
 name = "RakErosion"
-version = "0.8.3"
+version = "0.8.4"
 author = "rak"
 description = "Flowing water wears away dirt, sand, clay, and topsoil. Bends dig their outer banks and build sandbars inside, eddies scour pits around boulders and pools under falls, and mud settles in quiet water. Rock, gravel, and ore stay. Press Control+F1 by default to start or stop. This changes the terrain. In co-op, run it on one player's game."
 loader = "4.0"
@@ -49,3 +49,8 @@ min = 0
 max = 8
 step = 1
 help = "Set the number of workers that rebuild the original terrain. Use 0 for automatic selection or 1 to 8 for a fixed count. Choose fewer workers if the game slows down during startup. Applies the next time erosion starts."
+
+[[setting]]
+name = "solver only"
+default = "0"
+help = "Measure erosion performance without changing terrain. The solver discards its predictions when you stop. Turn this off to resume normal erosion on the next start."

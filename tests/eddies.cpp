@@ -1,5 +1,8 @@
 // Checks turbulence, spiral flow, and bed roughness against published measurements, on beds that hold and beds that wear.
 #include "../src/physics.h"
+#ifdef RAK_EROSION_GPU
+#include "../src/gpu.h"
+#endif
 #include <cstdio>
 #include <functional>
 
@@ -315,15 +318,134 @@ void sameOnEveryThread() {
     CHECK(std::all_of(levels.begin(), levels.end(), [](int level) { return level == -1; }));
     workers = usual;
 }
+
+// A 4 m wide channel drops 2 m at an 8 by 8 tile boundary.
+constexpr int lip = 31, width = 24;
+float waterfall(int y, int x) {
+    if (x < 4 || x >= width - 4) return wall;
+    return y <= lip ? 10.f : 8.f - .02f * (y - lip - 1) * dx;
+}
+
+// Hold both ends closed so any water and sediment reaching the lower pool must cross the lip.
+// Start a 50 cm deep current toward a 75 cm ridge.
+template <class Step> void waterfallLip(Step step) {
+    for (bool blocked : {false, true}) {
+        Flume w(64, width, 0, 0, 20, [&](int y, int x) {
+            const float z = waterfall(y, x);
+            return blocked && y == lip && z < wall ? z + .75f : z;
+        });
+        w.each([&](int i, int y, int) {
+            if (y >= lip || w.f[Z][i] >= wall) return;
+            w.f[H][i] = .5f;
+            w.f[S][i] = .005f;
+            w.f[M][i] = .01f;
+            if (y == lip - 1) w.f[R][i] = .2f;
+        });
+        w.mark(), w.prime();
+        double waterBelow = 0, soilBelow = 0;
+        const double area = lip * (width - 8) * dx * dx;
+        for (int t = 0; t < 10; t += w.p.tick) {
+            step(w, w.p, false);
+            double water = 0, soil = 0;
+            waterBelow = soilBelow = 0;
+            w.each([&](int i, int y, int) {
+                const double h = w.f[H][i] * dx * dx, load = (w.f[M][i] + w.f[S][i]) * dx * dx;
+                water += h;
+                soil += load;
+                if (y > lip) waterBelow += h, soilBelow += load;
+                if (blocked && y == lip) CHECK(h == 0 && load == 0 && w.f[R][i] == 0);
+            });
+            CHECK(std::abs(water - .5 * area) < 1e-4 && std::abs(soil - .015 * area) < 1e-5);
+            if (blocked) CHECK(waterBelow == 0 && soilBelow == 0);
+        }
+        if (!blocked) CHECK(waterBelow > 5 && soilBelow > .1);
+        std::printf("  %s lip, %.3f m3 of water and %.3f m3 of sediment reached the lower pool in 10 s\n",
+                    blocked ? "blocked" : "open", waterBelow, soilBelow);
+    }
+}
+
+// Simulate stale game depths by freezing one survey for a minute. A third flow with no
+// survey correction supplies a fresh reference every two seconds. No springs feed the pond.
+template <class Step> void staleSurvey(Step step) {
+    Flume reference(64, width, 0, .02f, 20, waterfall), fresh(64, width, 0, .02f, 20, waterfall),
+          stale(64, width, 0, .02f, 20, waterfall);
+    for (auto* w : {&reference, &fresh, &stale}) {
+        w->each([&](int i, int y, int) {
+            if (w->f[Z][i] >= wall) return;
+            if (y <= lip) w->f[H][i] = .5f;
+            w->f[K][i] = w->p.kdep;
+            w->f[TC][i] = w->p.tcdep;
+        });
+        w->mark(), w->prime();
+    }
+    const auto advanceTo = [&](int from, int end) {
+        for (int t = from; t < end; t += reference.p.tick) {
+            for (auto* w : {&fresh, &stale}) {
+                w->each([&](int i, int y, int) {
+                    const float initial = y <= lip && w->f[Z][i] < wall ? .5f : 0.f;
+                    const float depth = w == &stale && t < 60 ? initial : reference.f[H][i];
+                    w->observe(i, {depth, w->f[Z][i]});
+                });
+                step(*w, w->p, true);
+            }
+            advance(reference, reference.p, false);
+        }
+    };
+    // Evaluate the next proposed cut without applying it. Keep the channel fixed across runs.
+    struct Reading { double pond, flow, cut; };
+    const auto measure = [](Flume& w, const char* label) {
+        double volume = 0, discharge = 0, cut = 0;
+        plan(w, w.p);
+        w.each([&](int i, int y, int) {
+            if (y <= lip) volume += w.f[H][i] * dx * dx;
+            if (y == lip) {
+                discharge += w.f[R][i] * dx;
+                cut += std::max(0.f, -w.f[DZ][i]) * dx * dx;
+            }
+        });
+        std::printf("  %s survey, %.3f m3 upstream, %.4f m3/s over lip, %.6f m3 of proposed cuts at lip\n",
+                    label, volume, discharge, cut);
+        return Reading{volume, discharge, cut};
+    };
+    advanceTo(0, 60);
+    const auto current = measure(fresh, "fresh"), frozen = measure(stale, "frozen");
+    CHECK(current.pond < 1 && current.flow < .02 && current.cut == 0);
+    CHECK(frozen.pond > current.pond && frozen.flow > current.flow && frozen.cut > 0);
+    advanceTo(60, 120);
+    const auto resumed = measure(stale, "resumed");
+    CHECK(resumed.pond < 1 && resumed.flow < .02 && resumed.cut == 0);
+}
+
+#ifdef RAK_EROSION_GPU
+void gpuWater(int backend) {
+    Gpu gpu;
+    CHECK(gpu.open(backend));
+    if (!gpu.backend()) return;
+    std::printf("%s water surveys at 25 cm\n", backend == 1 ? "CUDA" : "DirectCompute");
+    const auto step = [&](World& w, const Params& p, bool nudge) { CHECK(gpu.advance(w, p, nudge)); };
+    waterfallLip(step);
+    staleSurvey(step);
+}
+#endif
 }  // namespace
 
 int main() {
     {
         std::vector<std::jthread> crew;
-        for (auto check : {gusts, roughness, slot, drownedDrop, jump, pillar, bend, straight, whirls, drownedFace}) crew.emplace_back(check);
+        for (auto check : {gusts, roughness, slot, drownedDrop, jump, pillar, bend, straight, whirls, drownedFace})
+            crew.emplace_back(check);
         crew.emplace_back(shelf, .01f, 1.6f), crew.emplace_back(shelf, .002f, 1.4f);
     }
     sameOnEveryThread();
+    std::puts("CPU water surveys at 25 cm");
+    waterfallLip(erosion::advance);
+    staleSurvey(erosion::advance);
+#ifdef RAK_EROSION_GPU
+#ifdef RAK_EROSION_CUDA
+    gpuWater(1);
+#endif
+    gpuWater(2);
+#endif
     std::puts(failures ? "eddies: FAILED" : "eddies: passed");
     return failures != 0;
 }

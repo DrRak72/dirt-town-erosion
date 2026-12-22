@@ -65,11 +65,24 @@ void reportDeposits(const Ground& ground) {
                  ground.sandFilled, 100 * ground.sandFilled / ground.filled, ground.filled - ground.sandFilled);
 }
 
+void performance(const Session& s, const Totals& t) {
+    if (!s.frames) return;
+    api->Log(modId, "Performance 0.8.4, %s, %s at %s. %.1f FPS (%.2f ms/frame, %.1f s sampled, baseline %.2f ms). "
+             "%lld s simulated, %llu columns written, %.2f ms/frame in terrain writer.",
+             s.solverOnly ? "solver only" : "full erosion", s.backend == 1 ? "CUDA" : s.backend == 2 ? "DirectCompute" : "CPU",
+             s.live().native ? "25 cm" : "1 m", 1000. * s.frames / s.frameTime, s.frameTime / s.frames,
+             s.frameTime / 1000, renderBudget.baselineMs, t.simulated, s.columnsWritten, s.writeMs / s.frames);
+}
+
 void stop(const char* why) {
     if (session) {
         const auto t = ended = session->report();
-        api->Log(modId, "Stopped: %s. Cut %.1f m3, settled %.1f m3, off the map %.1f m3, still in the water %.1f m3, not written %.2f m3. Canceled %.2f m3 of forecast cuts.",
-                 why, t.cut, t.fill, t.left, t.water, t.pending, t.refused);
+        performance(*session, t);
+        if (session->solverOnly)
+            api->Log(modId, "Solver only stopped (%s). Discarded predictions. No terrain writes.", why);
+        else
+            api->Log(modId, "Stopped: %s. Cut %.1f m3, settled %.1f m3, off the map %.1f m3, still in the water %.1f m3, not written %.2f m3. Canceled %.2f m3 of forecast cuts.",
+                     why, t.cut, t.fill, t.left, t.water, t.pending, t.refused);
         reportDeposits(session->live());
         if (session->stage == Stage::Done)
             api->Log(modId, "Net fill pending %.3f m3, dry deposits pending %.3f m3. Sediment balance error %.4f m3.",
@@ -80,7 +93,7 @@ void stop(const char* why) {
     nextProgress = 0;
 }
 
-void start(uintptr_t site, int player, bool retry = false) {
+void start(uintptr_t site, int player, bool solverOnly, bool retry = false) {
     Recipe recipe;
     if (!readRecipe(site, recipe)) {
         on = false;
@@ -96,7 +109,7 @@ void start(uintptr_t site, int player, bool retry = false) {
         (void)retry;
 #endif
         session = std::make_unique<Session>(site, player, engine, recipe, savedFolder(), visitSoil, native,
-                                            int(prefs::number(api, modId, "builders", 0, 0, 8)));
+                                            int(prefs::number(api, modId, "builders", 0, 0, 8)), solverOnly);
         api->Log(modId, "Original ground: %d builders, %d blocks.", session->builderCount(), session->blockCount());
     } catch (...) {
         session.reset();
@@ -106,7 +119,7 @@ void start(uintptr_t site, int player, bool retry = false) {
     readSettings();
     nextProgress = 0;
     nextLog = 0;
-    say("Erosion on. Reading the original map.");
+    say(solverOnly ? "Solver only. Reading the map without terrain writes." : "Erosion on. Reading the original map.");
 }
 
 // Developer check, solo only: rebuild one block, dig it, rebuild it again, and restore it.
@@ -217,10 +230,13 @@ void report() {
             api->Log(modId, "Original ground ready from the saved copy in %.0f ms.", s.rebuildMs);
         else if (stage == Stage::Scanning)
             api->Log(modId, "Original ground ready. %d blocks in %.0f ms.", s.rebuilt.load(), s.rebuildMs);
-        if (stage == Stage::Scanning && !s.link.limited && prefs::flag(api, modId, "self test", false)) selfTest();
-        if (stage == Stage::Running)
-            say(s.backend == 1 ? "Erosion is running on CUDA at 25 cm."
+        if (stage == Stage::Scanning && !s.solverOnly && !s.link.limited && prefs::flag(api, modId, "self test", false)) selfTest();
+        if (stage == Stage::Running) {
+            nextLog = now + 30000;
+            say(s.solverOnly ? "Solver only. Terrain changes are disabled."
+                : s.backend == 1 ? "Erosion is running on CUDA at 25 cm."
                 : s.backend == 2 ? "Erosion is running on DirectCompute at 25 cm." : "Erosion is running on the CPU.");
+        }
         nextProgress = stage == Stage::Settling ? now + 5000 : 0;
     }
     if (stage != Stage::Done) progress(s, stage);
@@ -251,8 +267,12 @@ void report() {
     if (now < nextLog) return;
     nextLog = now + 30000;
     const auto t = s.report();
+    if (stage == Stage::Running) performance(s, t);
     if (stage == Stage::Rebuilding)
         api->Log(modId, "Original ground: %d blocks done.", s.rebuilt.load());
+    else if (s.solverOnly)
+        api->Log(modId, "Solver only. Predicted changes %.2f m3, suspended %.2f m3. Physics %.1f ms per second, %d blocks, %d s skipped.",
+                 t.pending, t.water, t.flowMs, t.active, t.late);
     else
         api->Log(modId,
                  "Cut %.1f m3, settled %.1f, in the water %.1f, left the map %.1f, back at the springs %.1f, held for them %.1f, "
@@ -306,9 +326,14 @@ void tick(uintptr_t site) {
     stayingPlayer = player;
     if (!playable) return;
     // `self test = 1` in mod_configs/rak_erosion.ini starts erosion 10 seconds into a solo site and checks the map rebuild.
-    if (++siteSteps == 600 && !on && !multiplayer && prefs::flag(api, modId, "self test", false)) on = true;
+    if (++siteSteps == 600 && !on && !multiplayer && prefs::flag(api, modId, "self test", false) &&
+        !prefs::flag(api, modId, "solver only", false)) on = true;
     if (toggled) {
         on = !on;
+        if (session && session->solverOnly) {
+            stop("switched off");
+            return say("Solver only off. No terrain changes.");
+        }
         // Off while erosion runs: the water drops what it carries, and the mod writes it before it ends. On again before
         // then: erosion carries on.
         if (session && (session->stage == Stage::Running || session->unloading())) {
@@ -345,15 +370,16 @@ void tick(uintptr_t site) {
         }
     }
     if (!session) {
-        if (on) start(site, player);
+        if (on) start(site, player, prefs::flag(api, modId, "solver only", false));
         return;
     }
     const auto now = GetTickCount64();
     if (now >= nextRead) readSettings(), nextRead = now + 500;
     if (session->backend == -1) {
+        const bool solverOnly = session->solverOnly;
         api->Log(modId, "GPU unavailable. %s", session->deviceError.c_str());
         stop("GPU unavailable");
-        start(site, player, true);
+        start(site, player, solverOnly, true);
         if (session) say("GPU unavailable. Erosion will use the CPU at 1 m.");
         return;
     }
@@ -387,10 +413,12 @@ void onFrame(uintptr_t site) {
         if (!site || site != staying || !siteSteps) return;
         using namespace std::chrono;
         const auto stage = session ? session->stage.load() : Stage::Done;
+        const double now = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+        if (session) session->recordFrame(now);
         const bool solving = session && session->backend > 0 && (stage == Stage::Settling || stage == Stage::Running);
         // Keep the pre-erosion baseline through the CPU-heavy map rebuild and final terrain writes.
         if (session && !solving && renderBudget.baselineMs > 0) return;
-        renderBudget.frame(duration<double, std::milli>(steady_clock::now().time_since_epoch()).count(), solving);
+        renderBudget.frame(now, solving);
         if (solving) session->gpuPercent = renderBudget.percent;
     });
 }

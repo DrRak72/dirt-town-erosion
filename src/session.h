@@ -56,6 +56,7 @@ struct Totals {
     double dropped{}, carried{};     // Cubic meters the water dropped, and took away, when erosion was switched off.
     double columns{};                // Columns still to write while unloading, roughly.
     double flowMs{};                 // Physics time per game second.
+    int64_t simulated{};             // Completed seconds of erosion, excluding startup and shutdown.
     int active{};                    // Blocks with water in or beside them.
     int late{};                      // Game seconds skipped because the physics fell behind.
 };
@@ -64,6 +65,7 @@ class Session {
   public:
     const uintptr_t site;
     const int player;
+    const bool solverOnly;  // Fixed for this session, including the GPU fallback.
     std::atomic<Stage> stage{Stage::Rebuilding};
     static constexpr int warmupSeconds = 120;
     std::atomic<int> warmed{};
@@ -90,10 +92,23 @@ class Session {
     std::string deviceError;  // Read only after the worker publishes a negative backend.
     Link link;                 // Simulation thread only. The caller reads the game's queues into it.
     double stepMs{1000. / 60}; // Real time between steps, smoothed.
+    // The game callbacks share a lock. Count only the running stage so map
+    // preparation and final deposits don't distort the comparison.
+    double lastFrame{}, frameTime{}, writeMs{};
+    uint64_t frames{}, columnsWritten{};
+    void recordFrame(double nowMs) {
+        if (stage != Stage::Running || unloadWanted) {
+            lastFrame = 0;
+            return;
+        }
+        if (lastFrame > 0 && nowMs > lastFrame) ++frames, frameTime += nowMs - lastFrame;
+        lastFrame = nowMs;
+    }
 
     // Call on the simulation thread. Throws if the ground can't be read.
-    Session(uintptr_t s, int who, const Engine& e, const Recipe& map, std::wstring cacheFolder, VisitSoil& visit, bool native = false, int requested = 0)
-        : site(s), player(who), engine(e), recipe(map), folder(std::move(cacheFolder)), waiting(visit) {
+    Session(uintptr_t s, int who, const Engine& e, const Recipe& map, std::wstring cacheFolder, VisitSoil& visit,
+            bool native = false, int requested = 0, bool preview = false)
+        : site(s), player(who), solverOnly(preview), engine(e), recipe(map), folder(std::move(cacheFolder)), waiting(visit) {
         link.limited = who > 0;
         ground.native = native;
         if (!ground.open(site, engine.ground) || !ground.materials.read(site)) throw 1;
@@ -194,7 +209,11 @@ class Session {
         if (clock >= nextOutlets) readOutlets(), nextOutlets = clock + 2;
         watchWater(seconds);
         watchGround();
-        write(seconds);
+        if (!solverOnly) {
+            const Timer timer;
+            write(seconds);
+            if (stage == Stage::Running && !unloadWanted) writeMs += timer.ms();
+        }
         return true;
     }
 
@@ -426,6 +445,7 @@ class Session {
                 uint32_t column[16];
                 bool lostContact = false;
                 const float made = ground.change(r, c, want, job.shape[cellHead], column, written, &lostContact);
+                if (stage == Stage::Running && !unloadWanted) columnsWritten += written;
                 answer.made[cellHead] = made;
                 credit -= std::max(written, 1);
                 if (link.limited) {
@@ -881,11 +901,12 @@ class Session {
             for (int r = 0; r < frame.rows; ++r)
                 std::memcpy(&recycler.original[w.at(r, 0)], &was[size_t(r) * frame.cols], frame.cols * sizeof(float));
         }
-        loadSoil(w);
+        if (!solverOnly) loadSoil(w);
         struct Keep {  // However this visit ends.
             Session& s;
             const World& w;
             ~Keep() {
+                if (s.solverOnly) return;
                 try { s.saveSoil(w); } catch (...) {}
             }
         } keepSoil{*this, w};
@@ -934,11 +955,17 @@ class Session {
             plan(w, p);
             soften(w, p);
             settle(w, p, score);
-            const bool all = choose(w, p, score, busy, out);
+            // Keep the normal flow and sediment work. Predictions stay in ACC,
+            // subject to the same backlog limits, and never reach the game.
+            const bool all = solverOnly || choose(w, p, score, busy, out);
             crowded = std::clamp(crowded + (linked && !all ? 1 : -1), 0, 30);
             if (crowded == 0 || crowded == 30) rough = crowded > 0;
             p.hold = rough ? .25f : hold, p.step = rough ? .10f : step;
             w.tickMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+            {
+                Lock lock(gate);
+                totals.simulated += p.tick;
+            }
             ++steps;
             if (clockMs < report) continue;
             report = clockMs + 10000;
