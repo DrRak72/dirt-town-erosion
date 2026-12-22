@@ -345,6 +345,25 @@ void wetToe() {
 }
 
 void settling() {
+    // Ordinary dirt releases one part sand to three parts mud. The first deposit
+    // in a 1 m pool can be mostly sand while the remaining load is mostly mud.
+    {
+        Channel w;
+        const int i = w.at(7, 7);
+        w.f[H][i] = 1;
+        w.f[S][i] = .01f;
+        w.f[M][i] = .03f;
+        w.start();
+        const Params p = defaults();
+        w.bed(p);
+        const float sand = w.f[DEPS][i], mud = w.f[DEP][i] - sand;
+        CHECK(std::abs(sand - .01f * -std::expm1(-p.ws * p.tick)) < 1e-7f);
+        CHECK(std::abs(mud - .03f * -std::expm1(-mudSettle * p.tick)) < 1e-7f);
+        CHECK(std::abs(sand + w.f[S][i] - .01f) < 1e-7f && std::abs(mud + w.f[M][i] - .03f) < 1e-7f);
+        std::printf("  25%% sand in suspension, %.1f%% sand in the first deposit\n", 100 * sand / (sand + mud));
+        drop(w, p, false);
+        CHECK(std::abs(w.f[DEPS][i] - .01f) < 1e-7f && std::abs(w.f[DEP][i] - .04f) < 1e-7f);
+    }
     // A well-mixed pool loses mass at fall velocity times concentration. Over one settling
     // time, 1/e of each class stays suspended. Halving the time step gives the same answer.
     for (int tick : {1, 2}) {

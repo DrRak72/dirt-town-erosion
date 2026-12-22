@@ -43,6 +43,70 @@ void seed(World& w, bool flood) {
     w.prime();
 }
 
+void adaptiveBudget() {
+    FrameBudget b;
+    double now = 5000;
+    auto frames = [&](int count, int ms, bool solving) {
+        for (int i = 0; i < count; ++i) b.frame(now += ms, solving);
+    };
+    frames(34, 33, false);
+    CHECK(b.baselineMs == 33);
+    frames(36, 83, true);  // A drop from 30 to 12 fps.
+    CHECK(b.percent == FrameBudget::minimum && b.baselineMs == 33);
+    frames(32, 36, true);
+    CHECK(b.percent == FrameBudget::minimum);  // Stay put in the dead band.
+    frames(32, 33, true);
+    CHECK(b.percent > FrameBudget::minimum && b.percent < FrameBudget::initial);
+    frames(400, 33, true);
+    CHECK(b.percent == FrameBudget::defaultCap);
+    b.limit(25);
+    CHECK(b.percent == 25);
+    frames(100, 33, true);
+    CHECK(b.percent == 25);
+    frames(1, 5000, true);
+    CHECK(b.percent == 25 && b.baselineMs == 33);
+    frames(50, 20, false);
+    CHECK(b.baselineMs < 33);
+    b.limit(5);
+    CHECK(b.percent == FrameBudget::minimum);
+    std::atomic<int> percent{100};
+    std::atomic<bool> stop{}, unload{};
+    GpuPacing pace{percent, stop, unload};
+    CHECK(pace.burst(8) == 1);
+    CHECK(pace.pause(.25, 1) == 0 && pace.burst(8) == 8 && pace.burst(2) == 2);
+    CHECK(pace.pause(20, 1) == 0 && pace.burst(8) == 1);
+    percent = 50;
+    CHECK(pace.pause(4, 1) >= 3);  // Leave at most a fractional millisecond for the next burst.
+    percent = 10;
+    unload = true;
+    CHECK(pace.pause(20, 1) == 0);
+    unload = false;
+    stop = true;
+    CHECK(pace.pause(20, 1) == 0);
+}
+
+void paced(Gpu& gpu, bool flood) {
+    World original(69, 93), paced(69, 93);
+    Params p = defaults();
+    p.dx = .25f;
+    seed(original, flood);
+    seed(paced, flood);
+    std::atomic<int> percent{35};
+    std::atomic<bool> stop{true}, unload{};
+    GpuPacing pace{percent, stop, unload};
+    CHECK(!gpu.advance(paced, p, true, &pace) && paced.steps == 0);
+    stop = false;
+    for (int pass = 0; pass < 2; ++pass) {
+        CHECK(gpu.advance(original, p, true));
+        CHECK(gpu.advance(paced, p, true, &pace));
+        CHECK(original.live == paced.live && original.use == paced.use && original.front == paced.front);
+        CHECK(original.steps == paced.steps && original.dt == paced.dt);
+        for (int f = 0; f < COUNT; ++f)
+            CHECK(!std::memcmp(original.f[f], paced.f[f], original.size() * sizeof(float)));
+        percent = 60;
+    }
+}
+
 void retry(Gpu& gpu, int backend) {
     World cpu(31, 29), device(31, 29);
     Params p = defaults();
@@ -108,6 +172,8 @@ void exercise(int backend) {
     CHECK(gpu.backend() == backend);
     CHECK(gpu.advance(empty, defaults(), true));
     CHECK(empty.steps == 0 && empty.use.empty());
+    paced(gpu, true);
+    paced(gpu, false);
     compare(gpu, .25f, true, false);
     compare(gpu, .5f, false, true);
     retry(gpu, backend);
@@ -115,6 +181,7 @@ void exercise(int backend) {
 }
 
 int main() {
+    adaptiveBudget();
 #ifdef RAK_EROSION_CUDA
     exercise(1);
 #endif

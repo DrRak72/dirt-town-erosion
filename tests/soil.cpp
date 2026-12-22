@@ -263,7 +263,10 @@ int main() {
         const float share = surface == Sand ? .75f : .25f;
         CHECK(near(fill(c, m, .08f, surface, share), .08f));
         CHECK(near(total(c, surface), .16f) && near(total(c, other), .02f));
+        // The last free slot must not put the minority fraction on top of the bar.
+        CHECK((c.material[3] & 31) == surface);
         CHECK(near(fill(c, m, .08f, surface, share), .08f));
+        CHECK((c.material[3] & 31) == surface);
         CHECK(near(fill(c, m, .08f, other, 1 - share), .08f));
         CHECK(near(total(c, surface), .24f) && near(total(c, other), .10f));
         CHECK(total(c, Ore) == 1 && total(c, Rock) == .5f);

@@ -4,7 +4,7 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.8.0 passes the offline tests on an RTX 3080 Ti, but I haven't run it in a live game, and that includes how it handles soil between two saves. I also haven't tried the DirectCompute solver on an AMD or Intel GPU.
+Version 0.8.2 passed the offline tests on an RTX 3080 Ti. It still needs testing in a live game and on AMD and Intel GPUs.
 
 ## What you need
 
@@ -22,15 +22,25 @@ There's no prebuilt DLL here, so you have to build it first.
 3. Make a `rak_erosion` folder in the `mods` folder next to `dirttown.exe`.
 4. Copy `mod\mod.toml` and `mod\rak_erosion.dll` into it.
 
+If you're upgrading, replace both files. The automatic GPU budget needs the new frame event in `mod.toml`.
+
 ## Start and stop it
 
 Load a site and press **Control+F1**. Erosion starts off on every site, so you have to do this each time.
 
-The first time on a map, the mod rebuilds the map's original ground in the background. On Valley that takes about four minutes, and the game keeps its frame rate. It saves a copy in `mod_configs\rak_erosion` (about 14 MB for Valley), so later visits load it in under a second. Then it reads the water and estimates the currents, which can take another minute on large maps.
+The first time on a map, the mod rebuilds the map's original ground in the background. On Valley that can take several minutes. It saves a copy in `mod_configs\rak_erosion` (about 14 MB for Valley) so later visits load faster. Then it reads the water and estimates the currents. That can take a few more minutes on a large map.
 
 Press **Control+F1** again to stop, then **stay on the site until the mod says it has finished**. It writes the largest changes first and waits for its co-op queue to drain. If you leave early, you lose whatever it hasn't written. The game saves the changes that did reach the ground. If you change your mind while it's settling, press the key again to resume.
 
-The river drops while the soil settles, so the ground can refuse a change that was meant for a bank that's now dry. The mod tries those twice, 10 seconds apart, and then ends. Start erosion again to reuse the waiting soil.
+As the river drops, a dry bank can refuse a deposit and a shallow patch might take only a few millimeters at a time. The mod limits retries on those patches. It still finishes larger deposits and waits for the game to send any remaining co-op changes. You can restart erosion on the same visit to reuse the waiting soil.
+
+### Give the game more time to render
+
+The 25 cm solver adjusts to your frame rate automatically. The `gpu budget` setting in `mod_configs\rak_erosion.ini` or Mod Settings sets the upper limit. You can change it while erosion runs. The default is 60, and the range is 10 to 100.
+
+The mod measures how long the game takes to draw a frame before GPU flow starts. If it hasn't measured enough frames yet, it aims for 30 fps. It starts at 40% or your limit, whichever is lower. Every half second it checks the frame rate, backs off when frames slow down, and works back up to your limit as they recover.
+
+At 60%, the worker aims to spend at most 60% of each work and pause cycle submitting GPU work and waiting for it to finish. It leaves the rest for rendering. Your GPU's total usage can be higher. If you need more room for rendering, lower the limit. Erosion can take longer, but the grid stays at 25 cm. Look in `mods/modloader.log` for the current budget, frame times, and how much time the worker spent pausing.
 
 ### Speed
 
@@ -50,6 +60,8 @@ Speed changes how much the water erodes and how much it can carry. The game stil
 Sand and mud settle wherever the water has carried them. At high speeds the water can be holding more than the channel has room for, so the mod normally deposits up to half the water depth, or the unscaled share of the load if that's larger. Slowing down right before you stop doesn't change that for soil that's already in the water.
 
 In an open river, the excess goes off the map. The mod checks that there's a wet path to an exit, and current over a waterfall counts. In a closed basin, it uses up the space in the same pool first. It reports leftover suspended soil and skipped terrain changes separately.
+
+The remaining volume can include terrain changes the game hasn't applied yet, even after the water has dropped all its soil. At 25 cm resolution the mod skips deposits of 0.5 mm or less. A patch taking less than 7.5 mm per attempt gets up to 16 attempts. A refusal counts as eight.
 
 ## Recycled soil
 
@@ -72,6 +84,10 @@ Dirt, topsoil, duff, sand, and clay all erode, sand fastest. Native clay and cla
 Rock, gravel, ore, quartz, asphalt, concrete, ice, and snow stay in place. The mod checks for the stock material names, so this holds even if a custom map changes their strength or price. Anything with a price over 100 is protected too.
 
 Sand moves more slowly near the bed and tends to build bars. Silt and clay travel farther and settle as dirt. When there's room, a mixed deposit keeps the two in separate layers, and a thin sheet of pure mud stays mud even next to a thick sandbar. The game can still move all of this by gravity.
+
+The model treats ordinary dirt as 25% sand, topsoil as 20%, and clay as 5%. The rest travels as mud. Sand settles 30 times faster than mud, so you can see a lot of it even in a river that cuts through dirt. In a test with 1 m of still water and a load of ordinary dirt, the first two seconds of settling left a deposit that was about 91% sand. Most of the mud was still in the water.
+
+To see how much sand actually reached the ground, look for `Terrain deposits` in `mods/modloader.log`. It counts successful deposits across all four layers, including soil that later washes away again.
 
 For roads, packing to 90% slows erosion to a tenth of the normal rate. The exception is the map's original riverbeds, where packed ground wears at full speed. A causeway more than 10 cm above the original bed still gets the benefit of packing. For a ford at bed level, use gravel.
 
@@ -144,13 +160,15 @@ If your computer can run both GPU solvers, you can time them against each other:
 
 This runs the same 512 by 512 channel through CUDA and DirectCompute for seven 2-second intervals and alternates which one goes first. The first interval is a warmup, and the result is the median of the other six. The time includes transfers, tile preparation, flow, stress, and turbulence, but not rendering or terrain writes. It fails if any bit of the two results differs. A match on one GPU doesn't guarantee the same rounding on other drivers. To use recordings of Valley instead of the channel, add one or two absolute paths. The file format is in `tests/compare.cpp`.
 
+Run `.\build.bat compare --paced` to compare the original CUDA schedule with DirectCompute at the default budget cap. You can add the same recording paths after `--paced`.
+
 To check it in the real game, add `self test = 1` to `mod_configs\rak_erosion.ini`. Erosion then starts 10 seconds into each solo site. When the original ground is ready, the mod logs how it compares with the live ground, digs a test patch, checks that the rebuild ignores the dig, and restores the patch. Remove the line when you're done.
 
 ## How it works
 
 This part is for anyone who wants to know where the numbers come from. You don't need it to play.
 
-There are three solvers. With `gpu = 1` (the default), the mod tries CUDA first, then DirectCompute on the default Windows graphics adapter. Both compute flow and sediment transport at 25 cm, one flow cell per terrain column, and a CPU worker handles bed changes. The GPU runs up to eight substeps per batch and yields after long batches so that the game can render.
+There are three solvers. With `gpu = 1` (the default), the mod tries CUDA first, then DirectCompute on the default Windows graphics adapter. Both compute flow and sediment transport at 25 cm, one flow cell per terrain column, and a CPU worker handles bed changes. The worker times each burst of one to eight substeps and aims for 4 ms per burst. A single substep can take longer than that. Pausing between bursts keeps the same substeps and updates the wet area at the same points. In a live game, a slower solver can receive a different water survey on its next update.
 
 The two GPU solvers share their equations in `src/flow.inl`, and they're written to round the same way. Both use explicit fused products and the same cube root for spillways, and both flush subnormal single-precision values to zero. The shader also corrects the rounding of division and square roots. DirectCompute needs double precision only for the sediment that leaves the map.
 

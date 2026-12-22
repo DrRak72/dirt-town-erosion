@@ -556,6 +556,14 @@ void inspectQueue(const char* when) {
 
 void solo(Water& water, const std::vector<Cell>& first) {
     begin();
+    CHECK(renderBudget.cap == FrameBudget::defaultCap && session->gpuPercent == FrameBudget::initial);
+    values["gpu budget"] = "25";
+    readSettings();
+    CHECK(renderBudget.cap == 25 && session->gpuPercent == 25);
+    values["gpu budget"] = "0";
+    readSettings();
+    CHECK(renderBudget.cap == FrameBudget::defaultCap);
+    values.erase("gpu budget");
     CHECK(rebuilds >= blocksAcross * blocksAcross);
     if (std::thread::hardware_concurrency() >= 8) CHECK(together > 1);
     packed();
@@ -839,6 +847,148 @@ void recycling(Water& water) {
     unload(worst);
 }
 
+namespace erosion {
+// Drive the two halves of shutdown separately. No GPU or wall clock controls when a reply arrives.
+void testNativeShutdown() {
+    VisitSoil visit;
+    Session s(site, 0, engine, Recipe{}, L"", visit, true);
+    CHECK(WaitForMultipleObjects(DWORD(s.builders.size()), s.builders.data(), TRUE, 10000) == WAIT_OBJECT_0);
+    CHECK(s.restored && s.ground.native);
+    World w(N, N);
+    const Params p = defaults();
+    std::vector<int> busy(s.ground.blocks()), ending;
+    std::deque<Sample> replies;
+
+    // When a live survey leaves only 2 cm of a 10 cm coating, retain its 25% sand share.
+    const int patch = w.at(0, 0);
+    w.f[DEP][patch] = .10f;
+    w.f[DEPS][patch] = .025f;
+    auto& survey = s.inbox.emplace_back();
+    survey.detail = true;
+    survey.spot[0].room = .02f;
+    s.take(w, replies, busy, 1);
+    CHECK(std::abs(w.f[DEP][patch] - .02f) < 1e-6f && std::abs(w.f[DEPS][patch] - .005f) < 1e-6f);
+    s.inbox.emplace_back().detail = true;
+    s.take(w, replies, busy, 1);
+    CHECK(!w.f[DEP][patch] && !w.f[DEPS][patch]);
+
+    // 28,800 half-millimeter films total 0.9 cubic meters. No individual column can accept one.
+    for (int r = 8; r < 80; ++r)
+        for (int c = 8; c < 408; ++c) {
+            const int i = w.at(r, c);
+            w.f[Z][i] = ground[at(r, c)].height();
+            w.f[SEEN][i] = .1f;
+            w.f[DEP][i] = w.f[ACC][i] = thin;
+            w.f[DEPS][i] = .25f * thin;
+        }
+    s.begin(w, p, busy, ending);
+    CHECK(s.flush(w, p, busy, ending));
+    CHECK(s.jobs.empty() && s.report().columns == 0);
+    s.saveSoil(w);
+    CHECK(visit.entries.size() == 1 && std::abs(visit.entries[0].sand + visit.entries[0].mud - .9) < 1e-6);
+    CHECK(std::abs(visit.entries[0].sand - .225) < 1e-6 && std::abs(visit.entries[0].mud - .675) < 1e-6);
+
+    // A refusal can move a deposit one cell further down a wet channel on every pass.
+    constexpr int row = 268;  // A sandy bed that accepts both cuts and fills.
+    for (int c = 8; c < 108; ++c) {
+        const int i = w.at(row, c);
+        w.f[Z][i] = ground[at(row, c)].height();
+        w.f[SEEN][i] = depth[at(row, c)] = .1f;
+    }
+    const int first = w.at(row, 8);
+    w.f[DEP][first] = w.f[ACC][first] = .01f;
+    const auto answer = [&] {
+        for (int n = 0; n < 100 && s.inbox.empty(); ++n) s.write(1. / 60);
+        CHECK(!s.inbox.empty());
+        s.take(w, replies, busy, 1);
+    };
+    s.begin(w, p, busy, ending);
+    refusing = true;
+    int rounds = 0;
+    while (!s.flush(w, p, busy, ending)) {
+        CHECK(++rounds <= 2);
+        if (rounds == 2) CHECK(w.f[ACC][first + 1] > thin);
+        // A delayed write must neither count as a refusal nor let the worker finish early.
+        for (int n = 0; n < 12; ++n) CHECK(!s.flush(w, p, busy, ending));
+        answer();
+    }
+    refusing = false;
+    CHECK(rounds == 2 && !writes);
+    s.saveSoil(w);
+    CHECK(std::abs(visit.entries[0].sand + visit.entries[0].mud - (.9 + .01 / 16)) < 1e-6);
+
+    // On a later stop, retry the blocked fill. A 0.25 mm cut and a 0.75 mm rise are both valid.
+    w.f[ACC][first + 3] = -.00025f;
+    w.f[DEP][first + 4] = w.f[ACC][first + 4] = .00075f;
+    s.begin(w, p, busy, ending);
+    CHECK(!s.flush(w, p, busy, ending));
+    answer();
+    CHECK(s.report().cut > 0);
+    CHECK(s.report().fill > .01 / 16);
+    CHECK(writes == 3);
+    CHECK(s.flush(w, p, busy, ending));
+    std::puts("native shutdown preserved 0.9 m3 of films and stopped after two refusals");
+
+    // Productive deposits can need more than 16 full lifts.
+    const int deep = w.at(280, 200);
+    w.f[Z][deep] = ground[at(280, 200)].height();
+    w.f[SEEN][deep] = depth[at(280, 200)] = 3.f;
+    w.f[DEP][deep] = w.f[ACC][deep] = 2.16f;
+    s.begin(w, p, busy, ending);
+    rounds = 0;
+    while (!s.flush(w, p, busy, ending)) {
+        CHECK(++rounds <= 18);
+        answer();
+    }
+    CHECK(rounds == 18 && std::abs(w.f[ACC][deep]) <= thin);
+
+    // A 4 mm rise in one column writes 0.00025 m3 per reply. The old scheduler
+    // still had 2.445 of 2.450 m3 waiting after 20 replies.
+    for (int r = 8; r < 198; ++r)
+        for (int c = 8; c < 418; ++c) {
+            const int i = w.at(r, c);
+            w.f[DEP][i] = w.f[ACC][i] = thin;
+        }
+    const int shallow = w.at(280, 80);
+    w.f[Z][shallow] = ground[at(280, 80)].height();
+    w.f[SEEN][shallow] = depth[at(280, 80)] = .004f;
+    w.f[DEP][shallow] = w.f[ACC][shallow] = .24f;
+    // Another fill keeps seeking fresh cells on a recently dried bank.
+    for (int c = 8; c < 108; ++c) {
+        const int i = w.at(300, c);
+        w.f[Z][i] = ground[at(300, c)].height();
+        w.f[SEEN][i] = .1f;
+    }
+    w.f[DEP][w.at(300, 8)] = w.f[ACC][w.at(300, 8)] = .01f;
+    s.begin(w, p, busy, ending);
+    const auto start = s.report();
+    CHECK(std::abs(start.pending - 2.45) < 1e-5);
+    rounds = 0;
+    while (!s.flush(w, p, busy, ending)) {
+        CHECK(++rounds <= Relief::lastPasses);
+        answer();
+    }
+    const auto done = s.report();
+    const double written = done.fill - start.fill;
+    CHECK(rounds == Relief::lastPasses && std::abs(written - .004) < 1e-5);
+    s.saveSoil(w);
+    CHECK(std::abs(visit.entries[0].sand + visit.entries[0].mud + written - 2.45) < 1e-5);
+    std::printf("  %d replies applied %.6f m3 and retained %.6f m3\n", rounds, written, done.balance);
+
+    // A second shallow fill doubles the total per reply but each still advances only 4 mm.
+    w.f[Z][shallow + 1] = ground[at(280, 81)].height();
+    w.f[SEEN][shallow + 1] = depth[at(280, 81)] = .004f;
+    w.f[DEP][shallow + 1] = w.f[ACC][shallow + 1] = .24f;
+    s.begin(w, p, busy, ending);
+    rounds = 0;
+    while (!s.flush(w, p, busy, ending)) {
+        CHECK(++rounds <= Relief::lastPasses);
+        answer();
+    }
+    CHECK(rounds == Relief::lastPasses && std::abs(s.report().fill - done.fill - .008) < 1e-5);
+}
+}  // namespace erosion
+
 // The river falls while its soil settles, and then the dry ground refuses the changes planned for it. A slow link spreads
 // those refusals over a minute, so some of them always wait for another try. That must not hold the session open.
 void refusals(Water& water) {
@@ -868,7 +1018,7 @@ int main(int count, char** words) {
     if (count < 2) {
         // Run the sites in parallel and print their output in order.
         std::vector<FILE*> runs;
-        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet"}) runs.push_back(_popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r"));
+        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet", "native"}) runs.push_back(_popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r"));
         bool good = true;
         for (FILE* f : runs) {
             CHECK(f);
@@ -880,7 +1030,8 @@ int main(int count, char** words) {
         return !good;
     }
     const std::string mode = words[1];
-    if (mode == "packet") std::puts("co-op final send");
+    if (mode == "native") std::puts("native shutdown");
+    else if (mode == "packet") std::puts("co-op final send");
     else std::printf("%s, %d minutes\n", mode.c_str(), mode == "fastest" || mode == "refused" ? 3 : mode == "edge" || mode == "recycle" ? 5 : 20);
     static MLApi a;
     connectApi(a);
@@ -892,6 +1043,7 @@ int main(int count, char** words) {
     freeSite[0] = [](uintptr_t s, uintptr_t, uintptr_t, uintptr_t) { return freed = s, uintptr_t{}; };
     netStep = [](uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return net.run(ground), uintptr_t{}; };
     build();
+    if (mode == "native") return testNativeShutdown(), 0;
     if (mode == "packet") mixedBed();
     const auto first = ground;
     const auto water = std::make_unique<Water>();

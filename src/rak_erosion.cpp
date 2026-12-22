@@ -19,6 +19,7 @@ int siteSteps{};
 int stayingPlayer{-1};
 VisitSoil& visitSoil = *new VisitSoil;  // Same lifetime as the session holder.
 Stage told{};
+FrameBudget renderBudget;
 ULONGLONG nextRead{}, nextLog{}, nextProgress{};
 double stepSeconds = 1. / 60;
 SRWLOCK lock = SRWLOCK_INIT;
@@ -32,6 +33,8 @@ void readSettings() {
     if (!session) return;
     session->speed = float(prefs::number(api, modId, "speed", 20, 1, 10000));
     session->recycle = prefs::flag(api, modId, "recycle", true);
+    renderBudget.limit(int(prefs::number(api, modId, "gpu budget", FrameBudget::defaultCap, FrameBudget::minimum, 100)));
+    session->gpuPercent = renderBudget.percent;
 }
 
 // Saved copies of each map's original ground and rivers.
@@ -56,11 +59,18 @@ bool (*sessionSite)(uintptr_t) = onStack;
 
 Totals ended{};  // The totals of the session that ended last.
 
+void reportDeposits(const Ground& ground) {
+    if (ground.filled > 0)
+        api->Log(modId, "Terrain deposits %.3f m3 of sand (%.1f%%), %.3f m3 of other soil.",
+                 ground.sandFilled, 100 * ground.sandFilled / ground.filled, ground.filled - ground.sandFilled);
+}
+
 void stop(const char* why) {
     if (session) {
         const auto t = ended = session->report();
         api->Log(modId, "Stopped: %s. Cut %.1f m3, settled %.1f m3, off the map %.1f m3, still in the water %.1f m3, not written %.2f m3. Canceled %.2f m3 of forecast cuts.",
                  why, t.cut, t.fill, t.left, t.water, t.pending, t.refused);
+        reportDeposits(session->live());
         if (session->stage == Stage::Done)
             api->Log(modId, "Net fill pending %.3f m3, dry deposits pending %.3f m3. Sediment balance error %.4f m3.",
                      t.balance, t.dry, t.cut - t.fill - t.left - t.water - t.balance);
@@ -197,9 +207,13 @@ void report() {
                  t.cut, t.fill, t.water, t.left + t.returned, t.returned, t.held, t.pending, t.flowMs, t.active, t.late,
                  s.riversCached ? "saved, " : s.riversDone ? "found, " : "searching, ", s.riverMinutes.load(),
                  s.tickMs / std::max(1, s.ticks), s.worst);
+    reportDeposits(s.live());
     if (s.backend == -2) api->Log(modId, "GPU stopped. %s", s.deviceError.c_str());
-    if (s.live().native)
-        api->Log(modId, "25 cm solver %s. Last GPU flow %.1f ms.", s.backend == 1 ? "CUDA" : s.backend == 2 ? "DirectCompute" : "CPU", s.gpuMs.load());
+    if (s.backend > 0 && (stage == Stage::Settling || stage == Stage::Running))
+        api->Log(modId, "25 cm solver %s. GPU budget %d%% (cap %d%%). Frames %.1f ms, baseline %.1f ms. "
+                 "Last GPU flow %.1f ms including %.1f ms of pacing.",
+                 s.backend == 1 ? "CUDA" : "DirectCompute", s.gpuPercent.load(), renderBudget.cap,
+                 renderBudget.frameMs, renderBudget.baselineMs, s.gpuMs.load(), s.gpuWaitMs.load());
     if (auto& l = s.link; l.limited) {
         api->Log(modId, "Co-op: sent %.0f columns a second. Longest queue %d blocks. The game dropped %lld blocks so far.",
                  l.sent / std::max(1., s.ticks * s.stepMs / 1000), l.longest, l.lost);
@@ -220,7 +234,10 @@ void tick(uintptr_t site) {
     }
     // The menu's own site comes between two visits, even when the game builds the next site at the same address.
     if (site != std::exchange(staying, site)) siteSteps = 0;
-    if (!playable || !siteSteps || stayingPlayer != player) visitSoil = {};
+    if (!playable || !siteSteps || stayingPlayer != player) {
+        visitSoil = {};
+        renderBudget = {};
+    }
     stayingPlayer = player;
     if (!playable) return;
     // `self test = 1` in mod_configs/rak_erosion.ini starts erosion 10 seconds into a solo site and checks the map rebuild.
@@ -249,13 +266,13 @@ void tick(uintptr_t site) {
         }
         stop("switched off");
         if (!on) {
-            if (ended.pending + ended.water >= 1) {
+            if (ended.pending + ended.water >= .05) {
                 char text[180];
-                if (ended.water >= .1)
-                    std::snprintf(text, sizeof text, "Erosion off. %.1f m3 stayed in the water. The game skipped %.1f m3 of terrain changes.",
+                if (ended.water >= .05)
+                    std::snprintf(text, sizeof text, "Erosion off. %.2f m3 stayed in the water. %.2f m3 of terrain changes remain unwritten.",
                                   ended.water, ended.pending);
                 else
-                    std::snprintf(text, sizeof text, "Erosion off. The game couldn't apply %.1f m3 of terrain changes.", ended.pending);
+                    std::snprintf(text, sizeof text, "Erosion off. Finished with %.2f m3 of terrain changes unwritten.", ended.pending);
                 return say(text);
             }
             return say("Erosion off. Finished settling soil.");
@@ -298,6 +315,20 @@ void Tick(uintptr_t site) {
     guarded([&] { tick(site); });
 }
 
+// Simulation ticks can run several times per frame. Measure only rendered frames on this site.
+void onFrame(uintptr_t site) {
+    guarded([&] {
+        if (!site || site != staying || !siteSteps) return;
+        using namespace std::chrono;
+        const auto stage = session ? session->stage.load() : Stage::Done;
+        const bool solving = session && session->backend > 0 && (stage == Stage::Settling || stage == Stage::Running);
+        // Keep the pre-erosion baseline through the CPU-heavy map rebuild and final terrain writes.
+        if (session && !solving && renderBudget.baselineMs > 0) return;
+        renderBudget.frame(duration<double, std::milli>(steady_clock::now().time_since_epoch()).count(), solving);
+        if (solving) session->gpuPercent = renderBudget.percent;
+    });
+}
+
 // The game's co-op step. It runs on the main thread once per simulation step while a session is open, and queues and
 // sends the ground that changed.
 constexpr uint32_t netStepCall = 0xC177FF, netStepRva = 0xC0D4E0;
@@ -325,7 +356,11 @@ void leaving(uintptr_t site) {
         stop("left the site");
     }
     // Teardown also runs when erosion is off. The next site can reuse this address.
-    if (site == staying) visitSoil = {};
+    if (site == staying) {
+        visitSoil = {};
+        renderBudget = {};
+        siteSteps = 0;
+    }
 }
 template <size_t I> uintptr_t Teardown(uintptr_t site, uintptr_t b, uintptr_t c, uintptr_t d) {
     leaving(site);
@@ -365,8 +400,9 @@ void install(const MLApi* a) {
             return a->Log(modId, "Inactive. The game's site teardown can't be hooked.");
     if (!a->HookCall(modId, netStepCall, netStepRva, reinterpret_cast<void*>(&NetStep), reinterpret_cast<void**>(&netStep)))
         return a->Log(modId, "Inactive. The game's co-op step can't be hooked.");
-    ready = a->Subscribe(modId, ML_TICK, reinterpret_cast<void*>(&Tick)) != 0;
-    a->Log(modId, ready ? "Ready. Press the erosion key to start." : "Inactive. The tick event is unavailable.");
+    ready = a->Subscribe(modId, ML_TICK, reinterpret_cast<void*>(&Tick)) &&
+            a->Subscribe(modId, ML_FRAME, reinterpret_cast<void*>(&onFrame));
+    a->Log(modId, ready ? "Ready. Press the erosion key to start." : "Inactive. The tick or frame event is unavailable.");
 }
 }  // namespace erosion
 

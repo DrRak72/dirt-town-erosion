@@ -92,6 +92,7 @@ int main() {
     CHECK(near(edit(-.1f), -.1f) && written == 1 && columns[0] == id && writes == 1);
     CHECK(near(edit(.04f), .04f) && written == 2 && columns[1] == id && writes == 2);
     CHECK((bed[id].material[1] & 31) == Sand && near(bed[id].thickness[1], .03f));
+    CHECK(std::abs(g.filled - .04 / 16) < 1e-7 && std::abs(g.sandFilled - .03 / 16) < 1e-7);
     for (int j : {id - 1, id + 1, id - width, id + width}) CHECK(bed[j].height() == 11);
     written = 0;
     bool lost = false;
@@ -120,6 +121,7 @@ int main() {
     water[id] = 0;
     CHECK(!g.change(r, c + 1, -.01f, shape, columns, written));
     CHECK(near(edit(.01f), .01f));
+    CHECK(std::abs(g.filled - .05 / 16) < 1e-7 && std::abs(g.sandFilled - .0375 / 16) < 1e-7);
 
     // A final shallow cut exposed dirt on one corner of every 4x4 group on a
     // sloping bed, even with the same history of cuts and fills at every column.

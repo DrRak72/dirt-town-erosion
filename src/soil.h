@@ -299,9 +299,12 @@ inline float fill(Cell& c, const Materials& m, float rise, int material = -1, fl
         s.push(other, lower);
         s.push(material, rise - lower);
     } else if (split && s.n == 3 && s.id[2] == material) {
-        // Only one slot remains. Extend the matching layer first.
-        s.push(material, rise - lower);
-        s.push(other, lower);
+        // With one slot left, merge the matching surface and put the second
+        // fraction just underneath. Appending it would cap a muddy bar with sand.
+        const float top = s.t[2] + (rise - lower);
+        s.id[2] = other;
+        s.t[2] = lower;
+        s.push(material, top);
     } else if (s.n == 4 && m.kind(s.id[3]) == Kind::Fine) s.t[3] += rise;
     else {
         // Without two layers, surface interpolation alone could turn a

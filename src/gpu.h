@@ -38,6 +38,7 @@ void directRelease(Pool&);
 
 #ifndef __CUDACC__
 #include "physics.h"
+#include "budget.h"
 
 namespace erosion {
 class Gpu {
@@ -45,7 +46,7 @@ class Gpu {
     std::vector<int> offset;
     void pack(World&, int resident);
     void unpack(World&);
-    bool solve(World&, const Params&, bool nudge);
+    bool solve(World&, const Params&, bool nudge, GpuPacing*);
 
   public:
     Gpu() = default;
@@ -66,9 +67,9 @@ class Gpu {
     }
     int backend() const { return pool.direct ? 2 : pool.stream ? 1 : 0; }
     const char* adapter() const { return pool.adapter; }
-    bool advance(World&, const Params&, bool nudge);
+    bool advance(World&, const Params&, bool nudge, GpuPacing* pace = nullptr);
     const char* error() const { return pool.failure; }
-    double lastMs{};
+    double lastMs{}, waitMs{};
 };
 
 namespace cuda_flow {
@@ -127,7 +128,7 @@ inline void Gpu::unpack(World& w) {
     }
 }
 
-inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
+inline bool Gpu::solve(World& w, const Params& p, bool nudge, GpuPacing* pace) {
     const int n = substeps(w, p, float(p.tick));
     const float dt = float(p.tick) / n;
     int resident = 0;
@@ -149,13 +150,23 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
                                      gravity * dt * p.n2, .45f * p.dx / dt, std::min(p.share, .7f) * p.dx / dt,
                                      p.band, dt / p.pull, p.n2, nudge, w.hasLoad};
         const int count = std::min(8, n - k);
-        if (pool.direct) {
-            if (!directRun(pool, slice, resident, count)) return false;
-        }
+        // Split submissions, never the physical interval. Only the final wet mask can grow the halo.
+        for (int left = count; left;) {
+            if (pace && pace->stop) return false;
+            const int steps = pace ? pace->burst(left) : left;
+            const auto begin = std::chrono::steady_clock::now();
+            if (pool.direct) {
+                if (!directRun(pool, slice, resident, steps)) return false;
+            }
 #ifdef RAK_EROSION_CUDA
-        else if (!pool.run(slice, resident, count)) return false;
+            else if (!pool.run(slice, resident, steps)) return false;
 #endif
-        resident = tiles;
+            resident = tiles;
+            left -= steps;
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            if (pace) waitMs += pace->pause(ms, steps);
+            else if (ms > 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // Original benchmark schedule.
+        }
         k += count;
         if (k < n) expand(w, [&](int b) {
             const int mask = offset[b] / 32;
@@ -175,16 +186,17 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
     return true;
 }
 
-inline bool Gpu::advance(World& w, const Params& p, bool nudge) {
+inline bool Gpu::advance(World& w, const Params& p, bool nudge, GpuPacing* pace) {
+    waitMs = 0;
     if (!backend()) return false;
     const auto start = std::chrono::steady_clock::now();
     refresh(w, nudge);
     layer(w, p);
-    if (!w.use.empty() && !solve(w, p, nudge)) return false;
+    if (!w.use.empty() && !solve(w, p, nudge, pace)) return false;
     stress(w, p);
     turbulence(w, p);
     lastMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    w.flowMs += lastMs;
+    w.flowMs += lastMs - waitMs;
     return true;
 }
 }  // namespace erosion

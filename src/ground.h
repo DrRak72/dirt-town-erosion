@@ -50,6 +50,7 @@ struct Ground {
     bool native{};
     gt::earth::Surface surface{};
     Materials materials{};
+    double filled{}, sandFilled{};  // Cubic meters of successful deposits, measured from the terrain layers.
     Frame frame{};
     const Cell* column{};
     const std::vector<float>* original{};    // One height per column.
@@ -413,13 +414,26 @@ struct Ground {
         return next.height() - height;
     }
 
-    bool commit(uint32_t i, const Cell& before, const Cell& after) const {
+    bool commit(uint32_t i, const Cell& before, const Cell& after) {
         gt::earth::Address address{};
         if (surface.pending() >= gt::earth::Surface::capacity / 2 ||
             !surface.clear(i, before.height(), after.height(), address) || !surface.matches(i, before))
             return false;
         surface.engine.set(surface.ground, &address, &after);
-        return surface.matches(i, after);
+        if (!surface.matches(i, after)) return false;
+        if (after.height() > before.height()) {
+            // Count material in all four layers. A thin cap can hide most of a deposit.
+            double rise = 0, sand = 0;
+            for (int k = 0; k < 4; ++k) {
+                rise += double(after.thickness[k]) - before.thickness[k];
+                if ((after.material[k] & 31) == materials.sand) sand += after.thickness[k];
+                if ((before.material[k] & 31) == materials.sand) sand -= before.thickness[k];
+            }
+            const double area = double(surface.grid.size) * surface.grid.size;
+            filled += area * rise;
+            sandFilled += area * std::clamp(sand, 0., std::max(0., rise));
+        }
+        return true;
     }
 };
 

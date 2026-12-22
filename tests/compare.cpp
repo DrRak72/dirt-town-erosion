@@ -1,5 +1,6 @@
 // Compare one production 25 cm flow interval, including packing, transfers, stress, and turbulence.
-// Pass --quick for a short test. Optional filenames select 25 cm Valley captures. No live game or terrain writes.
+// Pass --quick for a short test or --paced to compare the original CUDA schedule with paced DirectCompute.
+// Optional filenames select 25 cm Valley captures. No live game or terrain writes.
 #include "../src/gpu.h"
 #include <bit>
 #include <cstdio>
@@ -121,7 +122,10 @@ bool identical(const World& a, const World& b, bool details) {
 }
 
 bool benchmark(Gpu& cuda, Gpu& direct, const char* name, int height, int width, bool nudge, int runs,
-               const std::vector<float>& data = {}) {
+               bool paced, const std::vector<float>& data = {}) {
+    std::atomic<int> percent{FrameBudget::defaultCap};
+    std::atomic<bool> stop{}, unloading{};
+    GpuPacing pace{percent, stop, unloading};
     Params p = defaults(10000);
     p.dx = .25f;
     std::printf("%s: %d x %d, %.2f m, %d simulated seconds\n", name, height, width, p.dx, p.tick);
@@ -138,13 +142,14 @@ bool benchmark(Gpu& cuda, Gpu& direct, const char* name, int height, int width, 
     for (int k = 0; k <= runs; ++k) {
         // Warm both devices once, alternate which one runs first, and exclude setup and comparison.
         auto run = [&](Gpu& gpu, World& w) {
-            if (!gpu.advance(w, p, nudge)) check(false, gpu.error());
+            if (!gpu.advance(w, p, nudge, paced && &gpu == &direct ? &pace : nullptr)) check(false, gpu.error());
             check(w.steps > 0 && !w.use.empty() && gpu.lastMs > 0, "No flow simulated");
         };
         if (k & 1) run(cuda, a), run(direct, b);
         else run(direct, b), run(cuda, a);
         std::printf("  %s %d: %lld steps, %zu tiles, CUDA %.3f ms, DirectCompute %.3f ms\n",
                     k ? "pair" : "warmup", k, a.steps, a.use.size(), cuda.lastMs, direct.lastMs);
+        if (paced) std::printf("  DirectCompute budget %d%%, waited %.3f ms\n", percent.load(), direct.waitMs);
         match &= identical(a, b, !k || match);
         std::fflush(stdout);
         if (k) ct.push_back(cuda.lastMs), dt.push_back(direct.lastMs);
@@ -165,11 +170,12 @@ int main(int argc, char** argv) {
     if (!direct.open(2)) check(false, direct.error());
     std::printf("CUDA: %s\nDirectCompute: %s\n", cuda.adapter(), direct.adapter());
     const bool quick = argc > 1 && !std::strcmp(argv[1], "--quick");
-    const int first = quick ? 2 : 1;
-    bool ok = benchmark(cuda, direct, "dry front", 69, 93, false, 1);
-    ok &= benchmark(cuda, direct, "outlet", 69, 93, true, 1);
-    if (!quick && first == argc) ok &= benchmark(cuda, direct, "channel", 512, 512, true, 6);
+    const bool paced = argc > 1 && !std::strcmp(argv[1], "--paced");
+    const int first = quick || paced ? 2 : 1;
+    bool ok = benchmark(cuda, direct, "dry front", 69, 93, false, 1, paced);
+    ok &= benchmark(cuda, direct, "outlet", 69, 93, true, 1, paced);
+    if (!quick && first == argc) ok &= benchmark(cuda, direct, "channel", 512, 512, true, 6, paced);
     for (int i = first; i < argc; ++i)
-        ok &= benchmark(cuda, direct, argv[i], rows, cols, true, quick ? 1 : 6, survey(argv[i]));
+        ok &= benchmark(cuda, direct, argv[i], rows, cols, true, quick ? 1 : 6, paced, survey(argv[i]));
     return ok ? 0 : 1;
 }

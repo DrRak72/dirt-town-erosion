@@ -3,6 +3,7 @@
 // before the game frees the site. One more thread runs the physics and another looks for the map's original rivers.
 // Both of those work on copies, so the site can go away at any time.
 #pragma once
+#include "budget.h"
 #include "ground.h"
 #include "link.h"
 #include "recycle.h"
@@ -71,7 +72,8 @@ class Session {
     std::atomic<float> speed{20};
     std::atomic<bool> recycle{true};  // Return the soil that leaves the map to the springs.
     std::atomic<int> backend{};  // 0 CPU, 1 CUDA, 2 DirectCompute, -1 retry at 1 m, -2 CPU after device failure.
-    std::atomic<double> gpuMs{};
+    std::atomic<int> gpuPercent{FrameBudget::initial};
+    std::atomic<double> gpuMs{}, gpuWaitMs{};
     std::string deviceError;  // Read only after the worker publishes a negative backend.
     Link link;                 // Simulation thread only. The caller reads the game's queues into it.
     double stepMs{1000. / 60}; // Real time between steps, smoothed.
@@ -648,9 +650,14 @@ class Session {
             Lock lock(gate);
             batch.swap(inbox);
         }
+        bool answered = false;
+        float largest = 0;
+        // A useful pass places at least one sixteenth of a 12 cm lift in one column.
+        // A 1 m cell reports the mean height across 16 columns.
+        const float useful = Relief::lift / (Relief::lastPasses * (ground.native ? 1 : 16));
         for (auto& s : batch) {
             // Until a block's answer arrives, other readings of it can show half of the change.
-            if (s.wrote) busy[s.block] = 0;
+            if (s.wrote) busy[s.block] = 0, answered = true;
             else if (busy[s.block]) continue;
             const int by = s.block / blocksX * 8, bx = s.block % blocksX * 8;
             for (int k = 0; k < 64; ++k) {
@@ -665,10 +672,15 @@ class Session {
                 }
                 if (float& e = w.f[EDGE][i]; e >= 0) e = std::max(p.edge, std::min(e, spill));  // Under 0: the map closes this edge.
                 float& acc = w.f[ACC][i];
+                if ((s.asked >> k & 1) && stage == Stage::Unloading) {
+                    // A shallow column can accept millimeters even when several lifts remain.
+                    // Count those attempts separately so another busy block can't hide them.
+                    auto& tried = tries[size_t(by + k / 8) * frame.cols + bx + k % 8];
+                    largest = std::max(largest, std::abs(s.made[k]));
+                    if (!s.made[k]) tried += Relief::lastPasses / 2;
+                    else if (acc <= Relief::lift || s.made[k] < useful) ++tried;
+                }
                 acc -= s.made[k];
-                // The river falls while the soil settles, and leaves changes planned for its banks on dry ground.
-                if ((s.asked >> k & 1) && !s.made[k] && stage == Stage::Unloading)
-                    tries[size_t(by + k / 8) * frame.cols + bx + k % 8] += Relief::lastPasses / 2;
                 if (acc >= -1e-5f) {
                     w.f[PEAK][i] = 0;
                     if (!w.failurePath.empty()) w.failurePath[i] = 0;
@@ -684,9 +696,18 @@ class Session {
                 w.f[SHUT][i] = p.shut;
                 w.f[SAND][i] = p.sandy;
                 sediment.limit(w, i, firmer ? 0 : p.room);
-                w.f[DEP][i] = std::clamp(w.f[DEP][i], 0.f, std::max(0.f, p.room + acc));
-                w.f[DEPS][i] = std::min(w.f[DEPS][i], w.f[DEP][i]);
+                // A shallower bed survey trims the whole loose layer, including its sand fraction.
+                const float depth = std::max(0.f, p.room + acc);
+                if (float& loose = w.f[DEP][i]; loose > depth) {
+                    w.f[DEPS][i] *= depth / loose;
+                    loose = depth;
+                }
             }
+        }
+        // A slow link can deliver many surveys before the first reply. Only count completed writes.
+        if (answered && stage == Stage::Unloading) {
+            if (largest >= useful) slowReplies = 0;
+            else slowReplies += largest > 0 ? 1 : Relief::lastPasses / 2;
         }
         sediment.reconcile(w);
     }
@@ -745,7 +766,16 @@ class Session {
         const auto t = report();
         double sand = 0, load = 0;
         for (int r = 0; r < frame.rows; ++r)
-            for (int i = w.at(r, 0), e = i + frame.cols; i < e; ++i) sand += w.f[S][i], load += double(w.f[S][i]) + w.f[M][i];
+            for (int i = w.at(r, 0), e = i + frame.cols; i < e; ++i) {
+                sand += w.f[S][i];
+                load += double(w.f[S][i]) + w.f[M][i];
+                // Settling can empty the water while a mixed deposit still awaits a terrain write.
+                if (const double pending = w.f[ACC][i]; pending > 0) {
+                    const float loose = w.f[DEP][i];
+                    if (loose > 1e-6f) sand += pending * std::clamp(w.f[DEPS][i] / loose, 0.f, 1.f);
+                    load += pending;
+                }
+            }
         const double area = double(frame.dx) * frame.dx, extra = t.water + t.balance, mix = load > 0 ? sand / load : 0;
         const int per = ground.native ? 1 : 4;
         std::vector<SoilEntry> entries{{-1, -1, recycler.strayed.sand * area + extra * mix, recycler.strayed.mud * area + extra * (1 - mix)}};
@@ -763,6 +793,7 @@ class Session {
 
 #ifdef RAK_EROSION_GPU
         Gpu gpu;
+        GpuPacing pace{gpuPercent, stop, unloadWanted};
         if (ground.native) {
             if (!gpu.open()) {
                 deviceError = gpu.error();
@@ -796,16 +827,19 @@ class Session {
         const auto simulate = [&] {
 #ifdef RAK_EROSION_GPU
             if (backend > 0) {
-                if (gpu.advance(w, p, true)) {
+                if (gpu.advance(w, p, true, &pace)) {
                     gpuMs = gpu.lastMs;
-                    return;
+                    gpuWaitMs = gpu.waitMs;
+                    return true;
                 }
+                if (stop) return false;
                 // Keep the sediment inventory and pending writes if the GPU fails midstream.
                 deviceError = gpu.error();
                 backend = -2;
             }
 #endif
             advance(w, p, true);
+            return true;
         };
         // Let the currents develop before they can move soil.
         stage = Stage::Settling;
@@ -813,7 +847,7 @@ class Session {
             if (stop) return;
             take(w, batch, busy, fast);
             copyWater(w);
-            simulate();
+            if (!simulate()) return;
             warmed = (s + p.tick) * (ground.native ? warmupSeconds / 20 : 1);
         }
         {
@@ -839,7 +873,7 @@ class Session {
         w.flowMs = w.tickMs = 0;
         int steps = 0, late = 0, traced = 0;
         for (;;) {
-            while (clockMs < next) {
+            while (clockMs < next && !(unloadWanted && stage != Stage::Unloading)) {
                 if (stop) return;
                 Sleep(5);
             }
@@ -868,7 +902,7 @@ class Session {
             if (stage == Stage::Unloading) stage = Stage::Running;  // Switched on again before the soil was all written.
             copyWater(w);
             if (const int v = outletVersion; v != plumbed) plumbed = v, connect(w);
-            simulate();
+            if (!simulate()) return;
             const auto from = std::chrono::steady_clock::now();
             if (traced++ % 5 == 0) recycler.survey(w);
             recycler.collect(w);
@@ -914,8 +948,13 @@ class Session {
     }
 
     // ---- Unloading, on the physics thread.
+    friend void testNativeShutdown();
     static constexpr float tiny = 1e-4f;  // Changes under 0.1 mm a cell aren't worth a write.
+    // A 1 m cell can pool a thin deposit on one of 16 columns. A native cell has only one.
+    float minimumFill() const { return ground.native ? thin : tiny; }
+    bool worthWriting(float change) const { return change < -tiny || change > minimumFill(); }
     static constexpr uint32_t refusalWait = 10;  // Seconds until the second and last try of a change that the game refused.
+    unsigned slowReplies{};
     std::vector<uint8_t> tries;  // Final writes tried on each cell. A refused one counts as half of the limit.
     std::vector<int> layers;  // Keep adjacent blocks near the same pass, even through a slow link.
     // A cut can span all 16 columns. Fills need at least half a millimeter per column.
@@ -946,7 +985,7 @@ class Session {
             each(w, b, [&](int, int i, size_t) {
                 const float acc = w.f[ACC][i];
                 wetBlock |= w.f[SEEN][i] > .002f;
-                if (std::abs(acc) > tiny) total += std::abs(acc), columns += remaining(acc);
+                if (worthWriting(acc)) total += std::abs(acc), columns += remaining(acc);
             });
             // Pending replies and redirected deposits can reach initially empty blocks.
             if (total > 0 || busy[b] || wetBlock) work.push_back({-total, b});
@@ -961,6 +1000,7 @@ class Session {
         const double held = report().water, dropped = drop(w, p, true) * frame.dx * frame.dx;
         recycler.collect(w, true);
         const double columns = prioritize(w, busy, ending);
+        slowReplies = 0;
         tries.assign(size_t(frame.rows) * frame.cols, 0);
         layers.assign(busy.size(), 0);
         count(w);
@@ -993,8 +1033,10 @@ class Session {
                     cut += amount;
                 });
             });
+            // Moving a deposit to a fresh neighbor mustn't reset the retry limit.
+            if (slowReplies >= Relief::lastPasses) continue;
             each(w, b, [&](int, int i, size_t cell) {
-                if (!(w.f[ACC][i] > tiny) || open(i, cell)) return;
+                if (!(w.f[ACC][i] > minimumFill()) || open(i, cell)) return;
                 redirect(w, i, [&](int j) {
                     const int r = j / w.stride - 1, c = j % w.stride - 8;
                     return !busy[r / 8 * blocksX + c / 8] && open(j, size_t(r) * frame.cols + c);
@@ -1007,7 +1049,7 @@ class Session {
                 // Count every remaining layer of the block in the time estimate.
                 each(w, b, [&](int, int i, size_t) {
                     const float acc = w.f[ACC][i];
-                    if (std::abs(acc) > tiny) columns += remaining(acc);
+                    if (worthWriting(acc)) columns += remaining(acc);
                 });
                 continue;
             }
@@ -1016,7 +1058,7 @@ class Session {
             int n = 0, need = 0;
             each(w, b, [&](int k, int i, size_t cell) {
                 const float acc = w.f[ACC][i];
-                if (!(std::abs(acc) > tiny) || !open(i, cell)) return;
+                if (!worthWriting(acc) || !open(i, cell)) return;
                 job.change[k] = std::min(acc, Relief::lift);
                 if (budget > 0) job.shape[k].sample(w, i, true, ground.native);
                 columns += remaining(acc);
@@ -1025,9 +1067,6 @@ class Session {
             if (!n) continue;
             work = true;
             if (budget <= 0) continue;
-            each(w, b, [&](int k, int i, size_t cell) {
-                if (job.change[k] && w.f[ACC][i] <= Relief::lift) ++tries[cell];
-            });
             ++layers[b];
             busy[b] = need, budget -= need;
             out.push_back(job);

@@ -5,10 +5,8 @@
 #include <d3d11.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
-#include <chrono>
 #include <cstdio>
 #include <memory>
-#include <thread>
 #include "gpu.h"
 #include "flow_shaders.h"
 
@@ -165,7 +163,6 @@ bool directReserve(Pool& pool, int tiles) {
 }
 
 bool directRun(Pool& pool, Slice p, int resident, int steps) {
-    const auto begin = std::chrono::steady_clock::now();
     auto& d = *static_cast<Direct*>(pool.direct);
     auto& b = d.tiles;
     auto* ctx = d.context.Get();
@@ -212,8 +209,6 @@ bool directRun(Pool& pool, Slice p, int resident, int steps) {
     }
     DX_CHECK(d.read(b.flags.Get(), pool.wet, tiles * 2 * sizeof(UINT)));
     if (pool.wet[0]) return failed(pool, "returned nonfinite flow", E_FAIL);
-    if (std::chrono::steady_clock::now() - begin > std::chrono::milliseconds(2))
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return true;
 }
 

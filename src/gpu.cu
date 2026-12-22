@@ -3,10 +3,8 @@
 #include "gpu.h"
 #include <cuda_runtime.h>
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <thread>
 
 namespace erosion::cuda_flow {
 struct View {
@@ -119,7 +117,6 @@ bool Pool::reserve(int tiles) {
 }
 
 bool Pool::run(Slice p, int resident, int steps) {
-    const auto begin = std::chrono::steady_clock::now();
     auto work = static_cast<cudaStream_t>(stream);
     View v{device, table, p};
     const int tiles = p.end / 64;
@@ -149,10 +146,6 @@ bool Pool::run(Slice p, int resident, int steps) {
     CUDA_CHECK(cudaMemcpyAsync(wet, flags, 2 * tiles * sizeof(unsigned), cudaMemcpyDeviceToHost, work));
     if (!wait()) return false;
     if (wet[0]) return fail("CUDA returned nonfinite flow");
-    // Never queue more than eight steps. Yield additional time to the
-    // renderer on larger maps without spinning on the physics worker.
-    if (std::chrono::steady_clock::now() - begin > std::chrono::milliseconds(2))
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return true;
 }
 
