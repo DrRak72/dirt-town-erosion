@@ -1,0 +1,375 @@
+// Flowing water wears away soft ground and settles it downstream. Rock and gravel stay.
+#define NOMINMAX
+#include "modloader.h"
+#include "preferences.h"
+#include "recipe.h"
+#include "session.h"
+#include <memory>
+#include <utility>
+
+namespace erosion {
+constexpr char modId[] = "rak_erosion";
+const MLApi* api{};
+bool ready{};
+Engine engine{};
+std::unique_ptr<Session>& session = *new std::unique_ptr<Session>;  // Never destroyed at exit, when its threads are gone.
+int on{};                // Survives a live update.
+uintptr_t staying{};     // The site seen last, and for how many steps. The game loads small sites for its pictures.
+int siteSteps{};
+int stayingPlayer{-1};
+VisitSoil& visitSoil = *new VisitSoil;  // Same lifetime as the session holder.
+Stage told{};
+ULONGLONG nextRead{}, nextLog{}, nextProgress{};
+double stepSeconds = 1. / 60;
+SRWLOCK lock = SRWLOCK_INIT;
+
+void say(const char* text) {
+    api->Log(modId, "%s", text);
+    api->Toast(text);
+}
+
+void readSettings() {
+    if (!session) return;
+    session->speed = float(prefs::number(api, modId, "speed", 20, 1, 10000));
+    session->recycle = prefs::flag(api, modId, "recycle", true);
+}
+
+// Saved copies of each map's original ground and rivers.
+std::wstring cacheFolder() {
+    wchar_t path[MAX_PATH + 1]{};
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return {};
+    std::wstring s(path, n);
+    s.resize(s.find_last_of(L'\\') + 1);
+    return s + L"mod_configs\\rak_erosion";
+}
+std::wstring (*savedFolder)() = cacheFolder;
+
+// Play, joined, editor, and clip sites live on the main thread's stack, and the game frees them through the six calls
+// hooked in `install`. The menu's picture sites live on the heap and end elsewhere, so erosion never runs on them.
+bool onStack(uintptr_t site) {
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    return site >= low && site < high;
+}
+bool (*sessionSite)(uintptr_t) = onStack;
+
+Totals ended{};  // The totals of the session that ended last.
+
+void stop(const char* why) {
+    if (session) {
+        const auto t = ended = session->report();
+        api->Log(modId, "Stopped: %s. Cut %.1f m3, settled %.1f m3, off the map %.1f m3, still in the water %.1f m3, not written %.2f m3. Canceled %.2f m3 of forecast cuts.",
+                 why, t.cut, t.fill, t.left, t.water, t.pending, t.refused);
+        if (session->stage == Stage::Done)
+            api->Log(modId, "Net fill pending %.3f m3, dry deposits pending %.3f m3. Sediment balance error %.4f m3.",
+                     t.balance, t.dry, t.cut - t.fill - t.left - t.water - t.balance);
+        session.reset();
+    }
+    told = {};
+    nextProgress = 0;
+}
+
+void start(uintptr_t site, int player, bool retry = false) {
+    Recipe recipe;
+    if (!readRecipe(site, recipe)) {
+        on = false;
+        return say("Erosion can't read this map's water settings.");
+    }
+    api->Log(modId, "Reading the original map. %zu springs, %zu placed ponds, %s edges, player %d.", recipe.springs.size(),
+             recipe.ponds.size(), recipe.openEdge ? "open" : "closed", player);
+    try {
+        bool native = false;
+#ifdef RAK_EROSION_CUDA
+        native = !retry && prefs::flag(api, modId, "gpu", true);
+#else
+        (void)retry;
+#endif
+        session = std::make_unique<Session>(site, player, engine, recipe, savedFolder(), visitSoil, native);
+    } catch (...) {
+        session.reset();
+        on = false;
+        return say("Erosion can't read this ground.");
+    }
+    readSettings();
+    say("Erosion on. Reading the original map.");
+}
+
+// Developer check, solo only: rebuild one block, dig it, rebuild it again, and restore it.
+void selfTest() {
+    static std::array<Cell, 1024> first, second;
+    double same = 0, median = 0, largest = 0;
+    session->compare(same, median, largest);
+    api->Log(modId, "Self-test: %.2f%% of columns match the rebuilt original. Median difference %.4f m, largest %.2f m.", same * 100,
+             median, largest);
+    double at[3]{};
+    const auto& g = session->live().surface.grid;
+    if (!api->PlayerPos || !api->PlayerPos(session->site, at)) return api->Log(modId, "Self-test: no player position.");
+    const int x = std::clamp((int(std::floor(at[0] / g.size)) - g.x0) / 32 + 3, 0, g.blocks - 1);
+    const int z = std::clamp((int(std::floor(at[2] / g.size)) - g.z0) / 32, 0, (g.h + 31) / 32 - 1);
+    const int block = z * g.blocks + x;
+    const auto& ground = session->live();
+    if (!session->rebuild(block, first.data())) return api->Log(modId, "Self-test: the site is busy.");
+    int dug = 0;
+    std::vector<std::pair<uint32_t, Cell>> saved;
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t index = uint32_t((z * 32 + 8 + i / 8) * g.w + x * 32 + 8 + i % 8);
+        const Cell was = ground.column[index];
+        Cell deep = was;
+        for (auto& t : deep.thickness) t = 0;
+        deep.base = was.height() - 2;
+        gt::earth::Address a{};
+        ground.surface.engine.resolve(&a, ground.surface.ground, index, was.height());
+        if (a.layer != -1 || a.index != index) continue;
+        ground.surface.engine.set(ground.surface.ground, &a, &deep);
+        dug += ground.surface.matches(index, deep);
+        saved.push_back({index, was});
+    }
+    const bool again = session->rebuild(block, second.data());
+    size_t differ = 0;
+    for (size_t i = 0; i < first.size(); ++i) differ += std::memcmp(&first[i], &second[i], sizeof(Cell)) != 0;
+    int restored = 0;
+    for (const auto& [index, was] : saved) {
+        gt::earth::Address a{};
+        ground.surface.engine.resolve(&a, ground.surface.ground, index, was.height() - 2);
+        ground.surface.engine.set(ground.surface.ground, &a, &was);
+        restored += ground.surface.matches(index, was);
+    }
+    api->Log(modId, "Self-test: block %d. Dug %d columns by 2 m. Rebuilt again: %s, %zu of 1024 columns differ. Restored %d.", block,
+             dug, again ? "yes" : "no", differ, restored);
+}
+
+void report() {
+    auto& s = *session;
+    const auto now = GetTickCount64();
+    const Stage stage = s.stage;
+    if (stage == Stage::Failed) {
+        on = false;
+        stop("the physics thread failed");
+        return say("Erosion stopped. Check modloader.log.");
+    }
+    if (stage != told) {
+        told = stage;
+        if (stage == Stage::Scanning && s.fromCopy)
+            api->Log(modId, "Original ground ready from the saved copy in %.0f ms.", s.rebuildMs);
+        else if (stage == Stage::Scanning)
+            api->Log(modId, "Original ground ready. %d blocks in %.0f ms.", s.rebuilt.load(), s.rebuildMs);
+        if (stage == Stage::Scanning && !s.link.limited && prefs::flag(api, modId, "self test", false)) selfTest();
+        if (stage == Stage::Running)
+            say(s.backend == 1 ? "Erosion is running on CUDA at 25 cm." : "Erosion is running on the CPU.");
+        nextProgress = stage == Stage::Settling ? now + 5000 : 0;
+    }
+    if (stage == Stage::Settling && now >= nextProgress) {
+        char text[96];
+        std::snprintf(text, sizeof text, "Estimating currents for erosion. %d%% complete.", s.warmed * 100 / Session::warmupSeconds);
+        say(text);
+        nextProgress = now + 15000;
+    }
+    if (stage == Stage::Unloading && now >= nextProgress) {
+        const auto t = s.report();
+        if (s.link.limited && !s.link.connected) say("Erosion paused. Waiting for the co-op connection to finish settling soil.");
+        else if (t.columns > 0) {
+            const double seconds = std::max(2., t.columns / s.columnsPerSecond() * s.stepMs / 1000 / stepSeconds);
+            char text[220];
+            // The final passes depend on blocked writes, not column throughput.
+            if (seconds <= 5)
+                std::snprintf(text, sizeof text, "Erosion off. Checking remaining changes (%.1f m3). Stay on this site.", t.pending);
+            else
+                std::snprintf(text, sizeof text, "Erosion off. Settling %.1f m3 of soil. About %.0f %s plus retries. Stay on this site.",
+                              t.pending, seconds < 90 ? seconds : seconds / 60, seconds < 90 ? "seconds" : "minutes");
+            say(text);
+        }
+        if (!nextProgress) api->Log(modId, "Water dropped %.1f m3. Estimated export at stop %.1f m3. Still suspended %.1f m3.",
+                                   t.dropped, t.carried, t.water);
+        nextProgress = now + 30000;
+    }
+    if (now < nextLog) return;
+    nextLog = now + 30000;
+    const auto t = s.report();
+    if (stage == Stage::Rebuilding)
+        api->Log(modId, "Original ground: %d blocks done.", s.rebuilt.load());
+    else
+        api->Log(modId,
+                 "Cut %.1f m3, settled %.1f, in the water %.1f, left the map %.1f, back at the springs %.1f, held for them %.1f, "
+                 "waiting %.1f. Physics %.1f ms per second, %d blocks, %d s skipped. Original rivers: %s%d min of flow. "
+                 "Each step %.2f ms, longest %.2f.",
+                 t.cut, t.fill, t.water, t.left + t.returned, t.returned, t.held, t.pending, t.flowMs, t.active, t.late,
+                 s.riversCached ? "saved, " : s.riversDone ? "found, " : "searching, ", s.riverMinutes.load(),
+                 s.tickMs / std::max(1, s.ticks), s.worst);
+    if (s.backend == -2) api->Log(modId, "CUDA stopped. %s", s.deviceError.c_str());
+    if (s.live().native)
+        api->Log(modId, "25 cm solver %s. Last GPU flow %.1f ms.", s.backend == 1 ? "CUDA" : "CPU", s.gpuMs.load());
+    if (auto& l = s.link; l.limited) {
+        api->Log(modId, "Co-op: sent %.0f columns a second. Longest queue %d blocks. The game dropped %lld blocks so far.",
+                 l.sent / std::max(1., s.ticks * s.stepMs / 1000), l.longest, l.lost);
+        l.sent = l.longest = 0;
+    }
+    s.tickMs = s.worst = s.ticks = 0;
+}
+
+void tick(uintptr_t site) {
+    int player = 0;
+    const int multiplayer = api->Session(&player);
+    const bool toggled = api->KeyPressed(modId, "erosion") != 0;
+    const bool playable = site && sessionSite(site) && !Peek<uint8_t>(site + 0x163BA) &&
+                          (multiplayer == 0 ? player == 0 : multiplayer == 1 && player >= 0);
+    if (session && (!playable || site != session->site || player != session->player)) {
+        on = false;
+        stop("the site changed");
+    }
+    // The menu's own site comes between two visits, even when the game builds the next site at the same address.
+    if (site != std::exchange(staying, site)) siteSteps = 0;
+    if (!playable || !siteSteps || stayingPlayer != player) visitSoil = {};
+    stayingPlayer = player;
+    if (!playable) return;
+    // `self test = 1` in mod_configs/rak_erosion.ini starts erosion 10 seconds into a solo site and checks the map rebuild.
+    if (++siteSteps == 600 && !on && !multiplayer && prefs::flag(api, modId, "self test", false)) on = true;
+    if (toggled) {
+        on = !on;
+        // Off while erosion runs: the water drops what it carries, and the mod writes it before it ends. On again before
+        // then: erosion carries on.
+        if (session && (session->stage == Stage::Running || session->unloading())) {
+            const bool was = session->unloading();
+            session->unload(!on);
+            if (on && was && session->stage != Stage::Unloading) say("Erosion on.");
+        } else if (!on) {
+            stop("switched off");
+            return say("Erosion off.");
+        }
+    }
+    if (session && !multiplayer) session->link.limited = false;
+    if (session && session->stage == Stage::Done) {
+        if (session->link.limited && session->link.pending()) {
+            if (GetTickCount64() >= nextProgress) {
+                say("Waiting for the game to send the last co-op terrain changes. Stay on this site.");
+                nextProgress = GetTickCount64() + 30000;
+            }
+            return;
+        }
+        stop("switched off");
+        if (!on) {
+            if (ended.pending + ended.water >= 1) {
+                char text[180];
+                if (ended.water >= .1)
+                    std::snprintf(text, sizeof text, "Erosion off. %.1f m3 stayed in the water. The game skipped %.1f m3 of terrain changes.",
+                                  ended.water, ended.pending);
+                else
+                    std::snprintf(text, sizeof text, "Erosion off. The game couldn't apply %.1f m3 of terrain changes.", ended.pending);
+                return say(text);
+            }
+            return say("Erosion off. Finished settling soil.");
+        }
+    }
+    if (!session) {
+        if (on) start(site, player);
+        return;
+    }
+    const auto now = GetTickCount64();
+    if (now >= nextRead) readSettings(), nextRead = now + 500;
+    if (session->backend == -1) {
+        api->Log(modId, "CUDA unavailable. %s", session->deviceError.c_str());
+        stop("CUDA unavailable");
+        start(site, player, true);
+        if (session) say("CUDA unavailable. Erosion will use the CPU at 1 m.");
+        return;
+    }
+    if (!session->step(stepSeconds)) {
+        on = false;
+        stop("the ground changed");
+        return;
+    }
+    report();
+}
+
+template <class Work> void guarded(Work work) {
+    Lock hold(lock);
+    if (!ready) return;
+    try {
+        work();
+    } catch (...) {
+        ready = false;
+        try { session.reset(); } catch (...) {}
+        api->Log(modId, "Stopped after a callback failure.");
+        api->Toast("Erosion stopped. Check modloader.log.");
+    }
+}
+void Tick(uintptr_t site) {
+    guarded([&] { tick(site); });
+}
+
+// The game's co-op step. It runs on the main thread once per simulation step while a session is open, and queues and
+// sends the ground that changed.
+constexpr uint32_t netStepCall = 0xC177FF, netStepRva = 0xC0D4E0;
+using Net = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+Net netStep{};
+uintptr_t NetStep(uintptr_t net, uintptr_t site, uintptr_t c, uintptr_t d) {
+    const auto result = netStep(net, site, c, d);
+    guarded([&] {
+        if (session && session->site == site) session->link.read(net);
+    });
+    return result;
+}
+
+// The game frees a play, joined, editor, or clip site through one of these calls. Erosion's builder threads read the
+// site, so they end here first.
+constexpr uint32_t frees[] = {0x97BED4, 0x981A8C, 0x9DA082, 0x9E1DC2, 0x9F6364, 0x9FA3F4};
+constexpr uint32_t freeSiteRva = 0xFE2FC0;
+using Free = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+Free freeSite[std::size(frees)]{};
+
+void leaving(uintptr_t site) {
+    Lock hold(lock);
+    if (session && session->site == site) {
+        on = false;
+        stop("left the site");
+    }
+    // Teardown also runs when erosion is off. The next site can reuse this address.
+    if (site == staying) visitSoil = {};
+}
+template <size_t I> uintptr_t Teardown(uintptr_t site, uintptr_t b, uintptr_t c, uintptr_t d) {
+    leaving(site);
+    return freeSite[I](site, b, c, d);
+}
+template <size_t... I> constexpr auto teardowns(std::index_sequence<I...>) { return std::array<Free, sizeof...(I)>{&Teardown<I>...}; }
+constexpr auto teardown = teardowns(std::make_index_sequence<std::size(frees)>());
+
+// The background threads must end before this copy of the code can be unloaded.
+void detach() {
+    Lock hold(lock);
+    stop("updating");
+    visitSoil = {};
+    ready = false;
+}
+
+void install(const MLApi* a) {
+    api = a;
+    if (!a || a->version < 5 || !a->engine || !a->game || !a->game_id || std::strcmp(a->game_id, "8bc760ee0dcf") || !a->Session)
+        return;
+    const auto exe = uintptr_t(a->game);
+    const auto bind = [&](auto& f, size_t rva) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(exe + rva); };
+    bind(engine.ground.resolve, 0x90B730);
+    bind(engine.ground.get, 0x8F9FB0);
+    bind(engine.ground.set, 0x9149C0);
+    bind(engine.rebuild, 0xDFA600);
+    static int (*acquire)(uintptr_t);
+    static int (*release)(uintptr_t);
+    bind(acquire, 0x19D2740);
+    bind(release, 0x19D2A10);
+    engine.lock = [](uintptr_t site) { return acquire(site + 0x24D68); };
+    engine.unlock = [](uintptr_t site) { return release(site + 0x24D68); };
+    const auto step = Peek<float>(exe + 0x1D29710);
+    if (step > .001f && step < .1f) stepSeconds = step;
+    for (size_t i = 0; i < std::size(frees); ++i)
+        if (!a->HookCall(modId, frees[i], freeSiteRva, reinterpret_cast<void*>(teardown[i]), reinterpret_cast<void**>(&freeSite[i])))
+            return a->Log(modId, "Inactive. The game's site teardown can't be hooked.");
+    if (!a->HookCall(modId, netStepCall, netStepRva, reinterpret_cast<void*>(&NetStep), reinterpret_cast<void**>(&netStep)))
+        return a->Log(modId, "Inactive. The game's co-op step can't be hooked.");
+    ready = a->Subscribe(modId, ML_TICK, reinterpret_cast<void*>(&Tick)) != 0;
+    a->Log(modId, ready ? "Ready. Press the erosion key to start." : "Inactive. The tick event is unavailable.");
+}
+}  // namespace erosion
+
+BOOL WINAPI DllMain(HINSTANCE, DWORD why, LPVOID) {
+    if (why == DLL_PROCESS_ATTACH) erosion::install(MLBind());
+    return TRUE;
+}

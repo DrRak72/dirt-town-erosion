@@ -1,0 +1,156 @@
+// One physics worker owns the CUDA stream and both copies of the active blocks.
+#pragma once
+
+namespace erosion::cuda_flow {
+enum Slot { H, Q, R, S, M, EXPORT_MASS, REM, Z, LIFT, SPEED, MIX, MIXS, SRC, LEVEL, EDGE, PUSHX, PUSHZ, DRAGX, DRAGZ, STIR, ROLLX, ROLLZ, TARGET,
+            C, CM, VX, VZ, PX, PZ, KEEP, SQ, SR, MQ, MR, fields };
+constexpr int inputs = C, outputs = Z;
+struct Neighbors { int left, right, up, down, northeast, southwest, southeast; };
+struct Slice {
+    int pitch, end;
+    float dx, dt, vdt, gdt, gdtn2, fastest, lim, band, pull, n2;
+    bool nudge, hasLoad;
+};
+struct Pool {
+    float *data{}, *device{};
+    Neighbors *adj{}, *table{};
+    unsigned *wet{}, *flags{};
+    void *stream{}, *event{};
+    int capacity{};
+    char failure[192] = "CUDA is closed";
+
+    bool open();
+    bool reserve(int tiles);
+    bool run(Slice p, int resident, int steps);
+    bool download(int tiles);
+    void release();
+    bool fail(const char* operation, int status = 0);
+    bool wait();
+};
+}  // namespace erosion::cuda_flow
+
+#ifndef __CUDACC__
+#include "physics.h"
+
+namespace erosion {
+class Gpu {
+    cuda_flow::Pool pool;
+    std::vector<int> offset;
+    void pack(World&, int resident);
+    void unpack(World&);
+    bool solve(World&, const Params&, bool nudge);
+
+  public:
+    Gpu() = default;
+    Gpu(const Gpu&) = delete;
+    Gpu& operator=(const Gpu&) = delete;
+    ~Gpu() { pool.release(); }
+    bool open() { return pool.open(); }
+    bool advance(World&, const Params&, bool nudge);
+    const char* error() const { return pool.failure; }
+    double lastMs{};
+};
+
+namespace cuda_flow {
+inline constexpr int mapping[] = {HE, erosion::Q, erosion::R, erosion::S, erosion::M, OUT_, OUT_REM,
+                                  ZE, erosion::LIFT, AZ, ADEP, ADS, erosion::SRC, erosion::LEVEL, erosion::EDGE,
+                                  erosion::PUSHX, erosion::PUSHZ, erosion::DRAGX, erosion::DRAGZ, erosion::STIR,
+                                  erosion::ROLLX, erosion::ROLLZ};
+static_assert(sizeof(mapping) / sizeof(*mapping) == TARGET);
+}  // namespace cuda_flow
+
+inline void Gpu::pack(World& w, int resident) {
+    const int pitch = pool.capacity * 64;
+    // Block zero stands for every missing neighbor. Its high floor closes
+    // the face. The front grows before water can reach this wall.
+    if (!resident) {
+        offset.assign(w.live.size(), 0);
+        pool.adj[0] = {};
+        for (int j = 0; j < cuda_flow::inputs; ++j)
+            std::fill_n(pool.data + j * pitch, 64, j == cuda_flow::Z ? 1e6f : 0.f);
+    }
+    int next = std::max(1, resident);
+    for (int b = 0; b < int(w.live.size()); ++b)
+        if (w.live[b] && !offset[b]) offset[b] = 64 * next++;
+    const auto get = [&](int r, int c) {
+        return r >= 0 && r < w.br && c >= 0 && c < w.bc ? offset[r * w.bc + c] : 0;
+    };
+    for (int b = 0; b < int(offset.size()); ++b) {
+        const int o = offset[b];
+        if (!o) continue;
+        const int y = b / w.bc, x = b % w.bc;
+        pool.adj[o / 64] = {get(y, x - 1), get(y, x + 1), get(y - 1, x), get(y + 1, x), get(y - 1, x + 1), get(y + 1, x - 1), get(y + 1, x + 1)};
+        if (o / 64 < resident) continue;
+        const int i = w.at(y * 8, x * 8);
+        for (int j = 0; j < cuda_flow::TARGET; ++j)
+            for (int r = 0; r < 8; ++r)
+                std::memcpy(pool.data + j * pitch + o + r * 8, w.f[cuda_flow::mapping[j]] + i + r * w.stride, 32);
+        for (int r = 0; r < 8; ++r) {
+            const int k = i + r * w.stride;
+            const V target = _mm256_add_ps(_mm256_load_ps(w.f[SEEN] + k), _mm256_load_ps(w.f[OFFSET] + k));
+            _mm256_storeu_ps(pool.data + cuda_flow::TARGET * pitch + o + r * 8, target);
+        }
+    }
+}
+
+inline void Gpu::unpack(World& w) {
+    const int pitch = pool.capacity * 64;
+    for (int b = 0; b < int(offset.size()); ++b) {
+        const int o = offset[b];
+        if (!o) continue;
+        const int i = w.at(b / w.bc * 8, b % w.bc * 8);
+        for (int j = 0; j < cuda_flow::outputs; ++j)
+            for (int r = 0; r < 8; ++r)
+                std::memcpy(w.f[cuda_flow::mapping[j]] + i + r * w.stride, pool.data + j * pitch + o + r * 8, 32);
+        for (int r = i; r < i + 8 * w.stride; r += w.stride)
+            _mm256_store_ps(w.f[H] + r, _mm256_add_ps(_mm256_load_ps(w.f[HE] + r), _mm256_load_ps(w.f[LIFT] + r)));
+    }
+}
+
+inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
+    const int n = substeps(w, p, float(p.tick));
+    const float dt = float(p.tick) / n;
+    int resident = 0;
+    for (int k = 0; k < n;) {
+        const int tiles = int(w.use.size()) + 1;
+        if (tiles > pool.capacity) {
+            if (!pool.reserve(tiles)) return false;
+            // A flood outgrew the buffer. All flow changes still live on
+            // the device, so restart from the original state with more room.
+            k = resident = 0;
+        }
+        if (resident < tiles) pack(w, resident);
+        const cuda_flow::Slice slice{pool.capacity * 64, tiles * 64, p.dx, dt, dt / p.dx, gravity * dt / p.dx,
+                                     gravity * dt * p.n2, .45f * p.dx / dt, std::min(p.share, .7f) * p.dx / dt,
+                                     p.band, dt / p.pull, p.n2, nudge, w.hasLoad};
+        const int count = std::min(8, n - k);
+        if (!pool.run(slice, resident, count)) return false;
+        resident = tiles;
+        k += count;
+        if (k < n) expand(w, [&](int b) {
+            const int mask = offset[b] / 32;
+            return pool.wet[mask] || pool.wet[mask + 1];
+        });
+    }
+    if (!pool.download(resident)) return false;
+    unpack(w);
+    w.dt = dt;
+    w.steps += n;
+    expand(w);
+    return true;
+}
+
+inline bool Gpu::advance(World& w, const Params& p, bool nudge) {
+    if (!pool.stream) return false;
+    const auto start = std::chrono::steady_clock::now();
+    refresh(w, nudge);
+    layer(w, p);
+    if (!w.use.empty() && !solve(w, p, nudge)) return false;
+    stress(w, p);
+    turbulence(w, p);
+    lastMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    w.flowMs += lastMs;
+    return true;
+}
+}  // namespace erosion
+#endif

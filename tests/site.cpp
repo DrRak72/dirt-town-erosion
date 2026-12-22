@@ -1,0 +1,913 @@
+// Runs the whole mod, threads included, on a made-up site in memory. A second copy of the flow physics stands in for
+// the game's water, and coop.h stands in for its co-op queues. Checks what moved, what must not move, the soil balance,
+// and in co-op that every change reaches the other players without crowding out their own digging.
+//
+// With no argument, the solo, guest, host, and top speed runs go side by side in four processes.
+#include "../src/rak_erosion.cpp"
+#include "coop.h"
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
+#include <map>
+
+using namespace erosion;
+#define CHECK(x) ((x) ? void() : (std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x), std::exit(1)))
+
+namespace {
+constexpr int N = 512, cellsAcross = N / 4, blocksAcross = N / 32, X0 = -256, Z0 = 64;
+enum { Sand, Gravel, Clay, Rock, Moraine, Dirt };
+std::vector<uint8_t> memory(0x36000);
+const uintptr_t site = uintptr_t(memory.data());
+std::vector<Cell> ground(size_t(N) * N), untouched;
+float largestLayer{};
+std::vector<float> depth(size_t(N) * N);
+std::vector<uint8_t> tiles(size_t(blocksAcross) * blocksAcross * 72), kinds(6 * 0x178);
+std::vector<Outlet> outlets;
+struct Definition {
+    float x, z, radius, level, rate, width, length, closedEdge;
+};
+std::vector<Definition> recipe;
+std::atomic<int> holding{}, rebuilds{}, together{};
+int writes{}, player{}, session_{}, lockedWrites{};
+uintptr_t freed{};
+std::wstring saves;
+bool key{};
+std::map<std::string, std::string> values;
+std::vector<std::string> logs;
+coop::Net net;
+bool online{}, refusing{};  // The game refuses every change while `refusing` is set.
+std::function<void()> extra;  // Runs every step, for a player who digs or rain that wets the ground.
+
+template <class T> void write(size_t offset, T value) { std::memcpy(memory.data() + offset, &value, sizeof value); }
+template <class T> void table(size_t offset, std::vector<T>& v, size_t stride = sizeof(T)) {
+    const size_t n = v.size() * sizeof(T) / stride;
+    write(offset, GameList{uintptr_t(v.data()), n, n});
+}
+size_t at(int z, int x) { return size_t(z) * N + x; }
+
+// A valley that falls 2.5 m over its first 80 m and then only 12 cm, so that soil can settle. The map's own river runs
+// at x = 160, on a bed that is packed solid, as on the game's maps. Players dug a second channel at x = 352.
+void build() {
+    const char* names[] = {"sand", "gravel", "clay", "rock", "moraine", "dirt"};
+    const float rate[] = {1, .8f, 1, 0, .8f, 1}, cohesion[] = {0, .01f, 1.2f, 100, .1f, 1.2f};
+    for (int i = 0; i < 6; ++i) {
+        const auto p = uintptr_t(kinds.data()) + i * 0x178;
+        const size_t n = std::strlen(names[i]);
+        std::memcpy((void*)p, &names[i], 8);
+        std::memcpy((void*)(p + 8), &n, 8);
+        *(uint8_t*)(p + 0x40) = i == Rock;
+        std::memcpy((void*)(p + 0xB8), &rate[i], 4);
+        std::memcpy((void*)(p + 0xB0), &cohesion[i], 4);
+    }
+    for (int z = 0; z < N; ++z)
+        for (int x = 0; x < N; ++x) {
+            float top = 20 - 2.5f * std::min(z, 320) / 320 - .12f * std::max(z - 320, 0) / 192 + .002f * std::abs(x - 256);
+            const float river = std::abs(x - 160.f);
+            if (river < 14) top -= 1;
+            else if (river < 20) top -= (20 - river) / 6;
+            // Bands of other ground along the flow: rock, gravel, moraine, sand, and clay.
+            const int band = z / 64;
+            const int surface = band == 1 ? Rock : band == 2 ? Gravel : band == 3 ? Moraine : band == 4 ? Sand : band == 5 ? Clay : Dirt;
+            Cell c{top - 5, 0, uint16_t(river < 20 ? 65535 : 32767), 9, {Rock, uint8_t(Dirt | 0x40), uint8_t(surface | 0x40), 0x20}, {2, 1, 2, 0}};
+            ground[at(z, x)] = c;
+        }
+    untouched = ground;
+    for (int z = 0; z < N; ++z)
+        for (int x = 340; x < 364; ++x) {
+            auto& c = ground[at(z, x)];
+            // A pool 1 m deep, where soil settles.
+            if (z >= 392 && z < 440) c.base -= 1;
+            // Here the channel has only 50 cm of dirt left over the column's base, 20 cm more than the gravel bed needs.
+            if (z / 64 == 0 || z / 64 >= 6) c.base += 3.7f, c.thickness[0] = c.thickness[1] = 0, c.thickness[2] = 1.3f;
+            c.thickness[2] -= .8f;
+        }
+    const size_t g = 0x3978;
+    write(g + 0x9C, N), write(g + 0xA0, N), write(g + 0xA4, blocksAcross), write(g + 0xA8, blocksAcross);
+    write(g + 0xAC, .25f), write(g + 0xBC, X0), write(g + 0xC0, Z0);
+    table(g + 0xF0, ground), table(g + 0x1E0, depth), table(g + 0x238, tiles, 24), table(0x16498, tiles, 72);
+    table(0x31B8, kinds, 0x178);
+    write(0x38E8, uint8_t(1));
+    const float wx = (160 + X0 + .5f) * .25f, wz = (8 + Z0 + .5f) * .25f;
+    recipe = {{wx, wz, 2, -100002, 3, 0, 0, 0}};
+    table(0x25A8, recipe);
+    for (int x : {158, 159, 160, 161}) outlets.push_back({x + X0, 8 + Z0, -100002, .75f});
+    for (int x : {350, 351, 352, 353}) outlets.push_back({x + X0, 8 + Z0, -100002, .75f});
+    table(0x244C0, outlets);
+    // The block that holds the dug channel near z = 480 belongs to another player.
+    tiles[size_t(15 * blocksAcross + 11) * 72 + 0x30] = 1;
+}
+
+// The stand-in for the game's water: the same flow rules on the live ground, without any pull toward a target.
+struct Water {
+    World w{cellsAcross, cellsAcross};
+    Params p = defaults();
+    void ground_() {
+        for (int r = 0; r < cellsAcross; ++r)
+            for (int c = 0; c < cellsAcross; ++c) {
+                float z = 0;
+                for (int i = 0; i < 16; ++i) z += ground[at(r * 4 + i / 4, c * 4 + i % 4)].height();
+                w.f[Z][w.at(r, c)] = z / 16;
+            }
+        // The game's own rule for its open edges: a column lets water out where the one behind it stands higher.
+        for (int c = 0; c < cellsAcross; ++c)
+            for (int side = 0; side < 4; ++side) {
+                float sum = 0;
+                for (int i = c * 4; i < c * 4 + 4; ++i) {
+                    const size_t out[] = {at(0, i), at(N - 1, i), at(i, 0), at(i, N - 1)}, in[] = {at(1, i), at(N - 2, i), at(i, 1), at(i, N - 2)};
+                    sum += std::sqrt(std::max(0.f, ground[in[side]].height() - ground[out[side]].height()) * 4);
+                }
+                const int last = cellsAcross - 1, cell[] = {w.at(0, c), w.at(last, c), w.at(c, 0), w.at(c, last)};
+                w.f[EDGE][cell[side]] = std::min(sum * sum / 16, .5f);
+            }
+    }
+    void start() {
+        ground_();
+        for (const auto& o : outlets) w.f[SRC][w.at((o.z - Z0) / 4, (o.x - X0) / 4)] += o.rate;
+        w.mark();
+        for (int i = 0; i < 300; ++i) advance(w, p, false);
+        show();
+    }
+    void show() {
+        for (int z = 0; z < N; ++z)
+            for (int x = 0; x < N; ++x) {
+                const int i = w.at(z / 4, x / 4);
+                depth[at(z, x)] = w.f[H][i] > 0 ? std::max(0.f, w.f[Z][i] + w.f[H][i] - ground[at(z, x)].height()) : 0;
+            }
+    }
+    void step() {
+        ground_();
+        advance(w, p, false);
+        show();
+    }
+};
+
+void connectApi(MLApi& a) {
+    a = {};
+    a.game = reinterpret_cast<uint8_t*>(&a);
+    a.version = 5;
+    a.engine = 1;
+    a.game_id = "8bc760ee0dcf";
+    a.Log = [](const char*, const char* f, ...) {
+        char line[512];
+        va_list v;
+        va_start(v, f);
+        std::vsnprintf(line, sizeof line, f, v);
+        va_end(v);
+        logs.push_back(line);
+    };
+    a.Toast = [](const char*) {};
+    a.KeyPressed = [](const char*, const char*) { return int(std::exchange(key, false)); };
+    a.Session = [](int* p) { return *p = player, session_; };
+    a.Setting = [](const char*, const char* k, char* out, int n) { return std::snprintf(out, n, "%s", values[k].c_str()); };
+    api = &a;
+    ready = true;
+    engine.ground = {[](gt::earth::Address* o, uintptr_t, uint32_t i, float) { return *o = {i, -1, i}, o; },
+                     [](uintptr_t, uint32_t i) -> const Cell* { return &ground.at(i); },
+                     [](uintptr_t, const gt::earth::Address* o, const Cell* c) {
+                         if (refusing) return;
+                         ++writes;
+                         lockedWrites += tiles[(o->index / N / 32 * blocksAcross + o->index % N / 32) * 72 + 0x30];
+                         if (session && session->stage == Stage::Unloading)
+                             largestLayer = std::max(largestLayer, c->height() - ground.at(o->index).height());
+                         ground.at(o->index) = *c;
+                         if (online) net.mark(o->index);
+                     }};
+    engine.lock = [](uintptr_t) { return ++holding, 0; };
+    engine.unlock = [](uintptr_t) { return --holding, 0; };
+    engine.rebuild = [](uintptr_t s, int bx, int bz, Cell* out, void*, void*, void*) {
+        if (s != site || holding < 1) std::abort();
+        ++rebuilds;
+        for (int was = together; holding > was && !together.compare_exchange_weak(was, holding);) {}
+        // Take a little time, as the game does, so that builders overlap.
+        LARGE_INTEGER f, a, b;
+        QueryPerformanceFrequency(&f), QueryPerformanceCounter(&a);
+        do QueryPerformanceCounter(&b);
+        while ((b.QuadPart - a.QuadPart) * 100000 < 3 * f.QuadPart);
+        const int x = bx * 32 - X0, z = bz * 32 - Z0;
+        for (int i = 0; i < 1024; ++i) out[i] = untouched[at(z + i / 32, x + i % 32)];
+    };
+}
+
+// One simulation step: the mod's turn, then the game's co-op step.
+void turn() {
+    Tick(site);
+    if (extra) extra();
+    if (online) NetStep(net.address(), site, 0, 0);
+}
+
+double total(const std::vector<Cell>& g, int material) {
+    double t = 0;
+    for (const auto& c : g)
+        for (int i = 0; i < 4; ++i)
+            if ((c.material[i] & 31) == material) t += c.thickness[i];
+    return t / 16;
+}
+
+struct Result {
+    Totals t;
+    int worst{};  // Most columns written in any second.
+};
+// Start erosion and wait for the physics.
+void begin() {
+    key = true;
+    turn();
+    CHECK(on && session);
+    int before = writes;
+    for (int i = 0; session->stage != Stage::Running; ++i) {
+        turn();
+        if (i % 60 == 0) Sleep(1);
+        CHECK(i < 2000000 && on);
+    }
+    CHECK(writes == before);
+    while (!session->riversDone) Sleep(5);
+}
+Result run(Water& water, int seconds) {
+    Result out;
+    for (int s = 0; s < seconds; ++s) {
+        const int before = writes;
+        for (int i = 0; i < 60; ++i) turn();
+        out.worst = std::max(out.worst, writes - before);
+        if (s % 2) water.step();
+        Sleep(4);
+    }
+    // Let the physics catch up and the last answers come back.
+    for (int i = 0; i < 1200; ++i) {
+        turn();
+        if (i % 12 == 0) Sleep(2);
+    }
+    out.t = session->report();
+    CHECK(out.t.late == 0);
+    return out;
+}
+
+// Water wears the packed river bed at full speed. Packed ground elsewhere, and a packed fill in the river, wear at a
+// tenth of it.
+void packed() {
+    turn();
+    const auto rate = [](int z, int x) {
+        static Sample s;
+        session->live().inspect(z / 32 * blocksAcross + x / 32, 0, s);
+        return s.spot[z % 32 / 4 * 8 + x % 32 / 4].rate / session->live().materials.soil[Dirt].rate;
+    };
+    const auto change = [](int x, uint16_t packing, float rise) {
+        for (int i = 0; i < 16; ++i) {
+            auto& c = ground[at(8 + i / 4, x + i % 4)];
+            c.packing = packing, c.thickness[2] += rise;
+        }
+    };
+    CHECK(std::abs(rate(8, 160) - 1) < .01 && std::abs(rate(8, 352) - 1) < .01);
+    change(352, 65535, 0), change(160, 65535, .5f);
+    CHECK(std::abs(rate(8, 160) - .1) < .01 && std::abs(rate(8, 352) - .1) < .01);
+    change(352, 32767, 0), change(160, 65535, -.5f);
+}
+
+// The physics works in 1 m squares. They must not show: along the flow, the change from one column to the next is about
+// as large inside a square as between two squares.
+void smooth(const std::vector<Cell>& start) {
+    double between = 0, inside = 0;
+    for (int z = 1; z < N; ++z)
+        for (int x = 0; x < N; ++x) {
+            const float a = ground[at(z - 1, x)].height() - start[at(z - 1, x)].height(), b = ground[at(z, x)].height() - start[at(z, x)].height();
+            if (z % 64 && (std::abs(a) > .01f || std::abs(b) > .01f)) (z % 4 ? inside : between) += std::abs(a - b) / (z % 4 ? 3 : 1);
+        }
+    std::printf("  steps between squares are %.1f times those inside\n", between / inside);
+    CHECK(between < 2 * inside);
+}
+
+// `stale` is the share of the cut that the water's own count can miss: it is up to 10 seconds old.
+void inspect(const std::vector<Cell>& start, const Totals& t, double stale = .02) {
+    double cut = 0, fill = 0, river = 0, dug = 0;
+    int under = 0, gravelled = 0;
+    for (int z = 0; z < N; ++z)
+        for (int x = 0; x < N; ++x) {
+            const auto i = at(z, x);
+            const float h = ground[i].height(), was = start[i].height(), first = untouched[i].height();
+            const float d = h - was;
+            (d < 0 ? cut : fill) += std::abs(d) / 16;
+            if (d < 0) (x < 256 ? river : dug) -= d / 16;
+            // Cuts stop at the gravel line: 10 m under the original ground, or 30 cm over the column's base.
+            if (d < -.001f && h < std::max(first - 10, ground[i].base + .3f) - .003f) ++under;
+            // The rock and gravel bands never lose height.
+            if ((z / 64 == 1 || z / 64 == 2) && d < -.001f) ++under;
+            CHECK(std::isfinite(h) && ground[i].base == start[i].base);
+            for (int k = 0; k < 4; ++k) gravelled += (ground[i].material[k] & 31) == Gravel && ground[i].thickness[k] > .29f && z / 64 != 2;
+        }
+    std::printf("  cut %.0f m3 (river %.0f, dug channel %.0f), settled %.0f, in the water %.1f, left %.1f, waiting %.1f, %d columns reached the line, physics %.2f ms per second\n",
+                cut, river, dug, fill, t.water, t.left, t.pending, gravelled, t.flowMs);
+    CHECK(!under && !lockedWrites && gravelled > 500);
+    CHECK(std::abs(total(ground, Rock) - total(start, Rock)) < .01);
+    CHECK(total(ground, Gravel) >= total(start, Gravel) - .01);
+    CHECK(std::abs((cut - fill) - (t.cut - t.fill)) < .05);
+    // Every cubic meter cut is in a deposit, in the water, or off the map, give or take changes still waiting.
+    CHECK(std::abs(cut - fill - t.water - t.left) < t.pending + stale * cut + .5);
+    CHECK(dug > 2 && (fill > 2 || values["speed"] == "10000"));  // At the highest speed, the pool wears away again.
+    smooth(start);
+}
+
+int unloadSeconds{};
+constexpr int mostPerSecond = 11 * 222;  // A second of 60 steps touches up to 11 sends.
+// Switch erosion off and tick until the soil in the water is written and the session ends. `worst` gets the most
+// columns written in one second.
+Totals unload(int& worst) {
+    key = true;
+    turn();
+    CHECK(!on && session && session->unloading());
+    worst = 0;
+    for (int s = 0; session; ++s) {
+        const int before = writes;
+        for (int i = 0; i < 60 && session; ++i) turn();
+        worst = std::max(worst, writes - before);
+        Sleep(4);
+        CHECK(s < 3600);
+        unloadSeconds = s + 1;
+    }
+    return ended;
+}
+// After an unload, every cubic meter cut is in a deposit or off the map.
+void settled(const std::vector<Cell>& start, const Totals& t) {
+    double cut = 0, fill = 0;
+    for (size_t i = 0; i < ground.size(); ++i) {
+        const float d = ground[i].height() - start[i].height();
+        (d < 0 ? cut : fill) += std::abs(d) / 16;
+    }
+    std::printf("  off: the water dropped %.1f m3 and carried %.1f away. Cut %.1f m3, settled %.1f, left %.1f, not written %.2f\n", t.dropped, t.carried, cut, fill, t.left, t.pending);
+    CHECK(t.water < .01 && t.dropped > .1 && t.carried > -.01 && (values["speed"] == "10000" || t.carried < .01));
+    CHECK(std::abs((cut - fill) - (t.cut - t.fill)) < .05);
+    CHECK(std::abs(cut - fill - t.left) < t.pending + .1);
+    CHECK(std::abs(t.cut - t.fill - t.left - t.balance) < .02);
+    CHECK(t.dry <= t.pending && std::abs(t.balance) <= t.pending + 1e-7);
+    // Films thinner than 0.1 mm and deposits with no writable columns can remain.
+    // Some columns in a cut through moraine already hold all four layers. They can
+    // refuse a coating of dirt, so a few percent of the last load can stay unwritten.
+    CHECK(t.pending < std::max({1., .004 * cut, .03 * t.dropped}));
+}
+}  // namespace
+
+void clearSaves() {
+    WIN32_FIND_DATAW found;
+    HANDLE h = FindFirstFileW((saves + L"\\*").c_str(), &found);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do DeleteFileW((saves + L"\\" + found.cFileName).c_str());
+    while (FindNextFileW(h, &found));
+    FindClose(h);
+}
+
+// Another player's ground after the queues have emptied must be this player's ground.
+void same(const coop::Player& p) {
+    size_t differ = 0;
+    for (size_t i = 0; i < ground.size(); ++i) differ += std::memcmp(&p.ground[i], &ground[i], sizeof(Cell)) != 0;
+    std::printf("  player %d: %lld columns received, %zu differ, %lld blocks forgotten\n", p.number, p.received, differ, p.forgotten);
+    CHECK(!differ && !p.forgotten);
+}
+void drain() {
+    extra = {};
+    for (int i = 0; i < 3000; ++i) turn();
+}
+// A weak current can take exposed sand between pieces of native clay.
+void mixedBed() {
+    Ground g;
+    CHECK(g.open(site, engine.ground) && g.materials.read(site));
+    const auto before = ground;
+    std::vector<float> original(ground.size(), 30);
+    g.original = &original;
+    g.shutUntil.resize(size_t(cellsAcross) * cellsAcross);
+    g.shutUntil[0].record(1, -.1f, 0);
+    CHECK(g.shutUntil[0].state(2, false) == noCut && g.shutUntil[0].state(61, false) == writable);
+    CHECK(g.shutUntil[0].state(2, true) == lockedCell);
+    g.shutUntil[0].record(3, .1f, 0);
+    CHECK(g.shutUntil[0].state(4, false) == noFill);
+    g.shutUntil[0].record(5, -.1f, -.02f);
+    CHECK(g.shutUntil[0].state(6, false) == writable);
+    for (int z = 0; z < 4; ++z)
+        for (int x = 0; x < 4; ++x)
+            ground[at(z, x)] = Cell{25, 0, 32767, 0, {uint8_t(x % 2 ? Sand : Clay)}, {5}};
+    Sample s;
+    g.inspect(0, 0, s);
+    ground = before;
+    const auto& cell = s.spot[0];
+    CHECK(std::abs(cell.threshold - 2.1f) < .001f && cell.portions.size() == 2);
+    World bed(8, 8);
+    const int i = bed.at(0, 0);
+    bed.f[K][i] = cell.rate, bed.f[TC][i] = cell.threshold;
+    bed.portions[i] = cell.portions;
+    const auto slow = wear(bed, defaults(), i, 5), rapid = wear(bed, defaults(), i, 30);
+    const auto& sand = g.materials.soil[Sand];
+    CHECK(std::abs(slow.rate - .5f * sand.rate * (5 - sand.threshold)) < 1e-8f);
+    CHECK(std::abs(slow.sandy - sand.sandy) < 1e-5f);
+    const float sandRate = .5f * sand.rate * (30 - sand.threshold);
+    const float clayRate = .5f * g.materials.soil[Clay].rate * (30 - 16);
+    CHECK(std::abs(rapid.rate - sandRate - clayRate) < 1e-8f);
+    CHECK(std::abs(rapid.rate * rapid.sandy - sandRate * sand.sandy - clayRate * g.materials.soil[Clay].sandy) < 1e-8f);
+}
+
+// When a stream recedes over several depth surveys, the last 1 mm film
+// mustn't erase evidence of where the moving water carried the sediment.
+// A current only touches one end of a bank. An unrelated pool on the
+// opposite side must not make the entire strip retreat by the same amount.
+void bend() {
+    const auto before = ground;
+    const auto saved = depth;
+    Ground g;
+    CHECK(g.open(site, engine.ground) && g.materials.read(site));
+    g.shore.resize(size_t(cellsAcross) * cellsAcross);
+    g.moved.resize(g.blocks());
+    std::vector<float> original(ground.size(), 30);
+    g.original = &original;
+    for (int z = 11; z <= 16; ++z)
+        for (int x = 11; x <= 16; ++x) {
+            ground[at(z, x)] = Cell{25, 0, 32767, 0, {Dirt}, {5}};
+            depth[at(z, x)] = 0;
+        }
+    for (int a : {0, 3}) {
+        depth[at(12 + a, 11)] = .5f;
+        depth[at(15 - a, 16)] = .5f;
+        World w(8, 8);
+        const int i = w.at(3, 3);
+        w.f[Z][i] = 30, w.f[Z][i - 1] = w.f[Z][i + 1] = 29;
+        w.f[H][i - 1] = w.f[H][i + 1] = .125f;
+        w.f[TE][i - 1] = 12, w.f[ACC][i] = -.02f;
+        Relief shape;
+        shape.sample(w, i);
+        CHECK(shape.bank);
+        uint32_t columns[16];
+        int written = 0;
+        const float made = g.change(3, 3, -.02f, shape, columns, written);
+        const float nearWater = 30 - ground[at(12 + a, 12)].height();
+        const float away = 30 - ground[at(15 - a, 12)].height();
+        std::printf("  bend near the stream %.4f m, away %.4f m, mean %.4f m\n", nearWater, away, made);
+        CHECK(std::abs(made + .02f) < .0001f);
+        CHECK(nearWater > .04f && away == 0);
+        for (int z = 12; z < 16; ++z)
+            for (int x = 11; x <= 16; ++x) {
+                ground[at(z, x)].thickness[0] = 5;
+                depth[at(z, x)] = 0;
+            }
+        g.moved[0].clear();
+    }
+    ground = before;
+    depth = saved;
+}
+
+void receding() {
+    Ground g;
+    CHECK(g.open(site, engine.ground));
+    g.shore.resize(size_t(cellsAcross) * cellsAcross);
+    std::vector<WaterSample> depths(g.shore.size());
+    std::vector<uint8_t> wet(g.blocks());
+    constexpr int r = 10, c = 4;
+    const int cell = r * cellsAcross + c;
+    const auto a = at(r * 4, c * 4), b = a + 1;
+    const auto sample = [&](float low, float high) {
+        depth[a] = low, depth[b] = high;
+        g.depths(r, r + 1, depths, wet);
+    };
+    sample(.26f, .22f);
+    sample(.001f, 0);
+    sample(0, 0);
+    CHECK(!depths[cell].depth && depths[cell].bed > 1e5f);
+    CHECK(g.shore[cell].wet == 3);
+    CHECK(g.shore[cell].level > ground[a].height() + .2f);
+    // A 25 cm stream along the west edge of a cell can only reach that bank.
+    g.columns(r, c, [&](int k, uint32_t i) { depth[i] = k % 4 ? 0.f : .4f; });
+    g.depths(r, r + 1, depths, wet);
+    World w(16, 16);
+    const int j = w.at(8, 8);
+    w.measured = true;
+    w.f[Z][j] = 10, w.f[H][j] = depths[cell].depth;
+    w.f[TE][j] = w.f[TAU][j] = 12;
+    w.observe(j, depths[cell]);
+    for (int i : {j - 1, j + 1}) {
+        w.f[Z][i] = 10.5f, w.f[K][i] = .001f, w.f[TC][i] = 2;
+    }
+    const auto p = defaults();
+    const float west = bankDemand(w, p, j - 1, j), east = bankDemand(w, p, j + 1, j);
+    std::printf("  narrow stream west %.5f m, east %.5f m\n", west, east);
+    CHECK(std::abs(west - .006f) < 1e-5f && !east);
+    g.columns(r, c, [&](int, uint32_t i) { depth[i] = 0; });
+    // A second channel wets a different part of the bank.
+    sample(0, .08f);
+    CHECK(g.shore[cell].wet == 2 && std::abs(g.shore[cell].level - ground[b].height() - .08f) < .0001f);
+    float bed = 0;
+    g.columns(r, c, [&](int, uint32_t i) { depth[i] = .3f, bed += ground[i].height(); });
+    sample(.3f, .3f);
+    CHECK(std::abs(depths[cell].depth - .3f) < 1e-5f && std::abs(depths[cell].bed - bed / 16) < 1e-5f);
+    // A falling lake crosses a gentle slope. Preserve the submerged strip
+    // that received a thin deposit before the last trickle left the low row.
+    const auto before = ground;
+    CHECK(g.materials.read(site));
+    g.moved.resize(g.blocks());
+    std::vector<float> original(ground.size(), 30);
+    g.original = &original;
+    for (int z = r * 4 - 1; z <= r * 4 + 4; ++z)
+        for (int x = c * 4 - 1; x <= c * 4 + 4; ++x) {
+            const auto index = at(z, x);
+            original[index] = 30 + .04f * (z - r * 4);
+            ground[index] = Cell{original[index] - 5, 0, 32767, 0, {Dirt}, {5}};
+        }
+    for (float level : {30.2f, 30.14f, 30.09f, 30.045f, 30.001f, 30.f}) {
+        g.columns(r, c, [&](int, uint32_t i) { depth[i] = std::max(0.f, level - original[i]); });
+        g.depths(r, r + 1, depths, wet);
+    }
+    Relief thinLayer;
+    thinLayer.sand = 0xffff;
+    thinLayer.sandShare = 1;
+    std::fill_n(thinLayer.bed, 16, .005f);
+    int written = 0;
+    uint32_t columns[16];
+    CHECK(std::abs(g.change(r, c, .005f, thinLayer, columns, written) - .005f) < .0001f);
+    std::printf("  receding lake, %d of 16 wet columns received the layer\n", written);
+    CHECK(written == 16);
+    g.columns(r, c, [&](int, uint32_t i) {
+        CHECK(std::abs(ground[i].height() - original[i] - .005f) < .0001f);
+    });
+    ground = before;
+    sample(0, .05f);
+    CHECK(!std::isfinite(g.shore[cell].covered) && g.shore[cell].wet == 2);
+    g.columns(r, c, [&](int, uint32_t i) { depth[i] = 0; });
+    sample(0, 0);
+    CHECK(!depths[cell].depth && depths[cell].bed > 1e5f);
+}
+
+// Hold the last packet after the physics has finished. The off message must wait for the send.
+void lastPacket() {
+    session_ = 1, online = true;
+    net.open(true, N, blocksAcross, blocksAcross * blocksAcross);
+    net.join(1, false, 32, ground);
+    begin();
+    key = true;
+    turn();
+    net.mark(0);
+    session->link.add(0, 0);
+    for (int i = 0; session && session->stage != Stage::Done; ++i) {
+        CHECK(i < 10000);
+        Tick(site);
+        if (i % 60 == 0) Sleep(1);
+    }
+    CHECK(session && !on && session->link.limited);
+    Tick(site);
+    CHECK(session && session->link.pending() == 1);
+    for (int i = 0; i < 50 && session; ++i) turn();
+    CHECK(!session);
+    same(net.players[0]);
+}
+void inspectQueue(const char* when) {
+    std::printf("  %s: %.0f columns a second, longest queue %d blocks\n", when, session->link.sent * 60. / std::max(1, session->ticks), net.most);
+}
+
+void solo(Water& water, const std::vector<Cell>& first) {
+    begin();
+    CHECK(rebuilds >= blocksAcross * blocksAcross);
+    if (std::thread::hardware_concurrency() >= 8) CHECK(together > 1);
+    packed();
+    const auto played = run(water, 1200);
+    inspect(first, played.t);
+    CHECK(played.t.cut > 230);
+    for (const auto& l : logs)
+        if (l.find("Original rivers: found") != std::string::npos) { std::printf("  %s\n", l.c_str()); break; }
+
+    // Off: the water drops what it carries, the mod writes it, and then no more writes and the threads are gone.
+    int worst = 0;
+    settled(first, unload(worst));
+    CHECK(!on && !session);
+    int before = writes;
+    for (int i = 0; i < 600; ++i) turn();
+    CHECK(writes == before && !holding);
+
+    // The next start finds the saved copies of the original map and its rivers.
+    begin();
+    CHECK(std::any_of(logs.begin(), logs.end(), [](const std::string& l) { return l.find("from the saved copy") != std::string::npos; }));
+    CHECK(session->riversCached);
+    detach();
+    ready = true, on = false;
+
+    // Erosion stays off on sites that the game frees through other calls.
+    sessionSite = [](uintptr_t) { return false; };
+    key = true;
+    turn();
+    CHECK(!on && !session);
+    sessionSite = [](uintptr_t) { return true; };
+
+    // Leaving the site, or a loading screen, stops it at once.
+    begin();
+    memory[0x163BA] = 1;
+    before = writes;
+    turn();
+    CHECK(!on && !session && writes == before);
+    memory[0x163BA] = 0;
+    turn();
+    CHECK(!session);
+    // A live update ends the threads even in the middle of reading the original map.
+    clearSaves();
+    key = true;
+    turn();
+    turn();
+    CHECK(session && session->stage == Stage::Rebuilding);
+    detach();
+    CHECK(!session && !holding);
+    // The game freeing the site ends the builders first, even in the middle of the map.
+    ready = true, on = false;
+    clearSaves();
+    key = true;
+    turn();
+    CHECK(session && session->stage == Stage::Rebuilding);
+    Teardown<0>(site, 0, 0, 0);
+    CHECK(!session && !on && !holding && freed == site);
+}
+
+void guest(Water& water) {
+    player = 2, session_ = 1, online = true;
+    net.open(false, N, blocksAcross, blocksAcross * blocksAcross);
+    auto& host = net.join(0, true, 0, ground);
+    // The river's banks stay damp: the game marks 400 columns there every step, without a real change.
+    const auto rain = [] {
+        for (int z = 200; z < 300; ++z)
+            for (int x = 172; x < 176; ++x) net.mark(uint32_t(at(z, x)));
+    };
+    // Every 20 seconds the player digs 2,000 columns at once on dry land. Count the steps until the host has them all.
+    int dug = 0, digStep = 0, slowest = 0;
+    long long waited = 0;
+    int digs = 0;
+    const auto dig = [&] {
+        if (net.step % 1200 == 0) {
+            digStep = net.step, dug = 1;
+            for (int z = 100; z < 150; ++z)
+                for (int x = 440; x < 480; ++x) ground[at(z, x)].moisture ^= 0x4000, net.mark(uint32_t(at(z, x)));
+        }
+        if (!dug) return;
+        for (int b = 3; b < 5; ++b)
+            for (int x = 13; x < 15; ++x)
+                if (host.queue.count(b * blocksAcross + x)) return;
+        if (net.step == digStep) return;
+        dug = 0, waited += net.step - digStep, ++digs, slowest = std::max(slowest, net.step - digStep);
+    };
+    extra = [&] { rain(), dig(); };
+    // How long the same digging takes without erosion.
+    for (int i = 0; i < 7200; ++i) turn();
+    const double alone = double(waited) / digs;
+    waited = digs = slowest = 0;
+    auto start = ground;
+    begin();
+    session->link.sent = session->ticks = 0;
+    const auto played = run(water, 1200);
+    inspectQueue("eroding");
+    std::printf("  at most %d columns written in one second. Digging reaches the host after %.2f s, %.2f s without erosion\n", played.worst,
+                double(waited) / digs / 60, alone / 60);
+    inspect(start, played.t);
+    CHECK(played.worst <= mostPerSecond && played.t.cut > 230);
+    CHECK(double(waited) / digs < alone + 30);
+
+    // The connection drops: no writes until it is back.
+    host.queue.clear();
+    extra = {};
+    auto away = std::move(net.players);
+    net.players.clear(), net.publish();
+    turn(), turn();
+    int before = writes;
+    for (int s = 0; s < 30; ++s) {
+        for (int i = 0; i < 60; ++i) turn();
+        Sleep(4);
+    }
+    CHECK(writes == before);
+    net.players = std::move(away);
+    net.players[0].ground = ground;  // The host sends the whole site again.
+    net.publish();
+
+    // On again while the soil is still being written: erosion carries on, with clear water.
+    key = true;
+    turn();
+    for (int i = 0; session->stage != Stage::Unloading; ++i) {
+        turn();
+        if (i % 60 == 0) Sleep(1);
+        CHECK(i < 100000 && session);
+    }
+    key = true;
+    turn();
+    CHECK(on && session && !session->unloading());
+    for (int i = 0; session->stage != Stage::Running; ++i) {
+        turn();
+        if (i % 60 == 0) Sleep(1);
+        CHECK(i < 100000 && session);
+    }
+    run(water, 120);
+    CHECK(session->report().water > .1);
+    int worst = 0;
+    settled(start, unload(worst));
+    std::printf("  settling took %d s, at most %d columns in one second\n", unloadSeconds, worst);
+    CHECK(worst <= mostPerSecond);
+    same(net.players[0]);
+    drain();
+}
+
+void hosting(Water& water, const std::vector<Cell>& first) {
+    session_ = 1, online = true;
+    net.open(true, N, blocksAcross, blocksAcross * blocksAcross);
+    begin();
+    // Nobody has joined, so nothing holds the mod back. Then two players come. One is still loading at first.
+    const auto alone = run(water, 200);
+    auto& one = net.join(1, false, 32, ground);
+    one.loading = true, net.publish();
+    run(water, 20);
+    CHECK(!session->link.limited);
+    one.ground = ground, one.loading = false;
+    net.join(2, false, 32, ground);
+    net.most = 0;
+    turn();
+    CHECK(session->link.limited);
+    // Eight blocks of damp ground keep themselves in both queues.
+    extra = [] {
+        for (int b = 0; b < 8; ++b) net.mark(uint32_t(at(40, b * 32 + 5)));
+    };
+    session->link.sent = session->ticks = 0;
+    const auto played = run(water, 980);
+    inspectQueue("eroding for two players");
+    std::printf("  at most %d columns in one second alone, %d with players\n", alone.worst, played.worst);
+    inspect(first, played.t);
+    CHECK(played.worst <= mostPerSecond && played.t.cut > 230 && net.most <= 32);
+    int worst = 0;
+    settled(first, unload(worst));
+    std::printf("  settling took %d s, at most %d columns in one second\n", unloadSeconds, worst);
+    CHECK(worst <= mostPerSecond);
+    for (const auto& p : net.players) same(p);
+    drain();
+}
+
+// At the highest speed, the soil still balances and the limits still hold. Three minutes in, the water carries more soil
+// than its channel has room for, so stopping leaves part of it to the river.
+void fastest(Water& water, const std::vector<Cell>& first) {
+    values["speed"] = "10000";
+    begin();
+    CHECK(session->speed == 10000);
+    // Two seconds of time lapse can change a 200 m reach of a 20 m channel
+    // (64,000 columns). Avoid forcing whole blocks to wait for the next solve.
+    CHECK(session->columnsPerSecond() * defaults().tick >= 64000);
+    const auto played = run(water, 180);
+    inspect(first, played.t, 10. / 180);
+    CHECK(played.t.cut > 1000);
+    int worst = 0;
+    const auto t = unload(worst);
+    settled(first, t);
+    CHECK(worst <= 62000 && played.worst <= 62000);
+    CHECK(t.carried > 1);
+    std::printf("  thickest layer during stop %.3f m in %d s\n", largestLayer, unloadSeconds);
+    // Don't put a cliff at the edge of an 8 m block while its neighbor waits.
+    CHECK(largestLayer > 0 && largestLayer < .151f);
+}
+
+// Soil has settled where the river leaves the map, and it rises toward the edge except in one narrow gap. The water
+// that leaves through the gap wears the whole dam down, and the river takes its soil off the map.
+void edge(Water& water) {
+    const auto mean = [] {
+        double z = 0;
+        for (int x = 146; x < 174; ++x) z += ground[at(N - 1, x)].height();
+        return z / 28;
+    };
+    const double clear = mean();
+    for (int z = N - 48; z < N; ++z)
+        for (int x = 138; x < 182; ++x) {
+            const float rise = .5f * float(z - (N - 48)) / 47;
+            const bool gap = x >= 158 && x < 162 && z == N - 1;
+            ground[at(z, x)].thickness[2] += gap ? rise - .05f : rise;
+        }
+    for (int i = 0; i < 150; ++i) water.step();
+    const double dam = mean();
+    values["speed"] = "2000", values["recycle"] = "0";
+    begin();
+    const auto t = run(water, 300).t;
+    std::printf("  the river's exit: %.2f m before, %.2f m with the dam, %.2f m after 5 minutes. Off the map: %.0f of %.0f m3\n", clear, dam, mean(), t.left, t.cut);
+    CHECK(mean() < clear + .1 && t.left > .1 * t.cut);
+    int worst = 0;
+    unload(worst);
+}
+
+// The soil that leaves the map comes back at the springs. Waiting soil belongs to this visit.
+void recycling(Water& water) {
+    values["speed"] = "10000";
+    begin();
+    const auto t = run(water, 300).t;
+    std::printf("  cut %.0f m3, settled %.0f, left the map %.0f, came back %.0f, held %.0f\n", t.cut, t.fill, t.left + t.returned, t.returned, t.held);
+    CHECK(t.returned > 10 && t.returned < t.left + t.returned);
+    CHECK(std::abs(t.held - t.left) < .02);
+    int worst = 0;
+    const auto off = unload(worst);
+    CHECK(off.water < .01 && std::abs(off.cut - off.fill - off.left - off.balance) < .02);
+
+    // Restarting during this visit preserves soil even with recycling off.
+    values["recycle"] = "0";
+    begin();
+    const auto next = run(water, 12).t;
+    // Deposits that the game refused at the stop wait there too.
+    const double saved = off.left + off.balance;
+    std::printf("  saved %.1f m3 at the stop, and read %.1f on restart\n", saved, next.held - next.left);
+    CHECK(off.left > 1 && next.returned == 0);
+    CHECK(std::abs(next.held - next.left - saved) < .1);
+    unload(worst);
+
+    // Each save reuses the site address and already excavated ground. Only a restart within a visit can inherit soil.
+    for (const char* mode : {"solo", "host", "guest"}) {
+        leaving(site);
+        player = std::string(mode) == "guest" ? 2 : 0;
+        online = std::string(mode) != "solo";
+        session_ = online;
+        if (online) net.open(player == 0, N, blocksAcross, blocksAcross * blocksAcross);
+        if (player) net.join(0, true, 0, ground);
+        begin();
+        const auto first = run(water, 12).t;
+        std::printf("  %s new visit read %.1f m3\n", mode, first.held - first.left);
+        CHECK(std::abs(first.held - first.left) < .1);
+        const auto paused = unload(worst);
+        CHECK(paused.held + paused.balance > .2);
+        begin();
+        const auto resumed = run(water, 12).t;
+        CHECK(std::abs(resumed.held - resumed.left - paused.held - paused.balance) < .1);
+        unload(worst);
+
+        leaving(site);
+        begin();
+        const auto other = run(water, 12).t;
+        std::printf("  %s second save read %.1f m3\n", mode, other.held - other.left);
+        CHECK(std::abs(other.held - other.left) < .1);
+        unload(worst);
+    }
+    leaving(site);
+    player = 0, session_ = 0, online = false;
+
+    // Another save of the same map lost no soil, so it gets none.
+    ground = untouched;
+    begin();
+    const auto other = run(water, 12).t;
+    CHECK(std::abs(other.held - other.left) < .1);
+    unload(worst);
+}
+
+// The river falls while its soil settles, and then the dry ground refuses the changes planned for it. A slow link spreads
+// those refusals over a minute, so some of them always wait for another try. That must not hold the session open.
+void refusals(Water& water) {
+    values["speed"] = "10000";
+    player = 2, session_ = 1, online = true;
+    net.open(false, N, blocksAcross, blocksAcross * blocksAcross);
+    net.join(0, true, 0, ground);
+    begin();
+    run(water, 180);
+    refusing = true;
+    key = true;
+    turn();
+    int step = 0;
+    for (; session; ++step) {
+        net.down = step % 200 != 0;
+        turn();
+        if (step % 15 == 0) Sleep(1);
+        CHECK(step < 60 * 300);
+    }
+    refusing = net.down = false;
+    const double kept = ended.water + ended.balance;
+    std::printf("  ended after %d s with %.1f m3 refused. %.1f m3 of soil remains for this visit\n", step / 60, ended.pending, kept);
+    CHECK(ended.pending > 10);
+}
+
+int main(int count, char** words) {
+    if (count < 2) {
+        // Run the sites in parallel and print their output in order.
+        std::vector<FILE*> runs;
+        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet"}) runs.push_back(_popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r"));
+        bool good = true;
+        for (FILE* f : runs) {
+            CHECK(f);
+            char line[1024];
+            while (std::fgets(line, sizeof line, f)) std::fputs(line, stdout);
+            good &= _pclose(f) == 0;
+        }
+        std::puts(good ? "site: passed" : "site: FAILED");
+        return !good;
+    }
+    const std::string mode = words[1];
+    if (mode == "packet") std::puts("co-op final send");
+    else std::printf("%s, %d minutes\n", mode.c_str(), mode == "fastest" || mode == "refused" ? 3 : mode == "edge" || mode == "recycle" ? 5 : 20);
+    static MLApi a;
+    connectApi(a);
+    sessionSite = [](uintptr_t) { return true; };
+    wchar_t temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    saves = std::wstring(temp) + L"rak_erosion_site_" + std::to_wstring(GetCurrentProcessId()) + L"\\rak_erosion";
+    savedFolder = [] { return saves; };
+    freeSite[0] = [](uintptr_t s, uintptr_t, uintptr_t, uintptr_t) { return freed = s, uintptr_t{}; };
+    netStep = [](uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return net.run(ground), uintptr_t{}; };
+    build();
+    if (mode == "packet") mixedBed();
+    const auto first = ground;
+    const auto water = std::make_unique<Water>();
+    water->start();
+    Tick(site);
+    CHECK(!on && !session && !writes);
+    if (mode == "solo") solo(*water, first);
+    else if (mode == "packet") receding(), bend(), lastPacket();
+    else if (mode == "guest") guest(*water);
+    else if (mode == "fastest") fastest(*water, first);
+    else if (mode == "edge") edge(*water);
+    else if (mode == "recycle") recycling(*water);
+    else if (mode == "refused") refusals(*water);
+    else hosting(*water, first);
+    detach();
+    clearSaves();
+    RemoveDirectoryW(saves.c_str());
+    RemoveDirectoryW(saves.substr(0, saves.find_last_of(L'\\')).c_str());
+}

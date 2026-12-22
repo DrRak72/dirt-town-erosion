@@ -1,0 +1,1090 @@
+// One site's erosion. The simulation thread reads the ground and writes the changes. Builder threads rebuild the original
+// map in the background under the game's shared lock, the way the game's own tile worker does, and the mod ends them
+// before the game frees the site. One more thread runs the physics and another looks for the map's original rivers.
+// Both of those work on copies, so the site can go away at any time.
+#pragma once
+#include "ground.h"
+#include "link.h"
+#include "recycle.h"
+#include "soilfile.h"
+#include "transfer.h"
+#ifdef RAK_EROSION_CUDA
+#include "gpu.h"
+#endif
+#include <deque>
+#include <atomic>
+#include <cstdio>
+#include <functional>
+#include <numeric>
+#include <string>
+#include <thread>
+
+namespace erosion {
+
+// Functions in the game. The rebuild makes the map's original 32x32 block of columns from its recipe.
+struct Engine {
+    gt::earth::Engine ground{};
+    void (*rebuild)(uintptr_t site, int blockX, int blockZ, Cell* out, void*, void*, void*){};
+    int (*lock)(uintptr_t){};    // 0 once the shared lock is held.
+    int (*unlock)(uintptr_t){};
+};
+
+struct Lock {
+    SRWLOCK& gate;
+    explicit Lock(SRWLOCK& g) : gate(g) { AcquireSRWLockExclusive(&gate); }
+    ~Lock() { ReleaseSRWLockExclusive(&gate); }
+    Lock(const Lock&) = delete;
+    Lock& operator=(const Lock&) = delete;
+};
+
+// Unloading: erosion is off, and the soil the water carried is being written. Done: everything that could be written is.
+enum class Stage { Rebuilding, Scanning, Settling, Running, Unloading, Done, Failed };
+
+struct Totals {
+    double cut{}, fill{};            // Cubic meters that reached the game.
+    double water{}, left{};          // Cubic meters of soil in the water, and off the map, less what came back.
+    double returned{}, held{};       // Cubic meters put back at the springs, and waiting for its turn.
+    double pending{};                // Cubic meters planned and not written yet, as an absolute sum.
+    double balance{}, dry{};         // Net unwritten fill, and the part of all fills stranded on dry land.
+    double refused{};                // Forecast erosion canceled by a later ground survey.
+    double dropped{}, carried{};     // Cubic meters the water dropped, and took away, when erosion was switched off.
+    double columns{};                // Columns still to write while unloading, roughly.
+    double flowMs{};                 // Physics time per game second.
+    int active{};                    // Blocks with water in or beside them.
+    int late{};                      // Game seconds skipped because the physics fell behind.
+};
+
+class Session {
+  public:
+    const uintptr_t site;
+    const int player;
+    std::atomic<Stage> stage{Stage::Rebuilding};
+    static constexpr int warmupSeconds = 120;
+    std::atomic<int> warmed{};
+    std::atomic<int> riverMinutes{};
+    std::atomic<int> rebuilt{};    // Blocks of the original map rebuilt so far.
+    double rebuildMs{};            // Time until the original map was ready. Read it once `stage` leaves Rebuilding.
+    std::atomic<bool> fromCopy{};  // The original map came from the saved copy.
+    double tickMs{}, worst{};  // Total and longest time spent in `step`, for the log to read and clear.
+    int ticks{};
+    std::atomic<bool> riversDone{}, riversCached{};
+    std::atomic<float> speed{20};
+    std::atomic<bool> recycle{true};  // Return the soil that leaves the map to the springs.
+    std::atomic<int> backend{};  // 0 CPU, 1 CUDA, -1 retry at 1 m, -2 CPU after device failure.
+    std::atomic<double> gpuMs{};
+    std::string deviceError;  // Read only after the worker publishes a negative backend.
+    Link link;                 // Simulation thread only. The caller reads the game's queues into it.
+    double stepMs{1000. / 60}; // Real time between steps, smoothed.
+
+    // Call on the simulation thread. Throws if the ground can't be read.
+    Session(uintptr_t s, int who, const Engine& e, const Recipe& map, std::wstring cacheFolder, VisitSoil& visit, bool native = false)
+        : site(s), player(who), engine(e), recipe(map), folder(std::move(cacheFolder)), waiting(visit) {
+        link.limited = who > 0;
+        ground.native = native;
+        if (!ground.open(site, engine.ground) || !ground.materials.read(site)) throw 1;
+        const auto& g = ground.surface.grid;
+        original.assign(size_t(g.w) * g.h, 0);
+        const size_t columns = size_t(g.w) * g.h;
+        if (native) {
+            MEMORYSTATUSEX mem{};
+            mem.dwLength = sizeof mem;
+            if (g.size != .25f || !GlobalMemoryStatusEx(&mem) ||
+                columns * 376ull > std::min(mem.ullAvailPhys, mem.ullAvailPageFile) / 2) {
+                ground.native = false;
+                if (!ground.open(site, engine.ground)) throw 1;
+            }
+        }
+        ground.original = &original;
+        wet.assign(ground.blocks(), 0);
+        active.assign(ground.blocks(), 0);
+        queued.assign(ground.blocks(), 0);
+        look.assign(ground.blocks(), 0);
+        sum.assign(ground.blocks(), 0);
+        frame = ground.frame;
+        width = g.w, height = g.h, blocksX = ground.blockCols(), blocksZ = ground.blockRows();
+        originX = g.x0, originZ = g.z0;
+        physicalX = g.blocks;
+        sampledBlock.assign(size_t(physicalX) * ((height + 31) / 32), 0);
+        sampled = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!sampled) throw 3;
+        const int count = std::clamp(int(std::thread::hardware_concurrency()) / 4, 1, 4);
+        for (int i = 0; i < count; ++i)
+            if (HANDLE h = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+                    auto& s = *static_cast<Session*>(p);
+                    try {
+                        s.build(s.joined++);
+                    } catch (...) {
+                        s.stage = Stage::Failed;
+                    }
+                    return 0;
+                }, this, CREATE_SUSPENDED, nullptr))
+                builders.push_back(h);
+        if (builders.empty()) {
+            CloseHandle(sampled);
+            throw 3;
+        }
+        buildersLeft = int(builders.size());
+        for (HANDLE h : builders) SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL), ResumeThread(h);
+    }
+    // Waits for the background threads. A builder stops after its current block, and the physics checks for a stop at
+    // least every 2 seconds of simulated flow.
+    ~Session() {
+        stop = true;
+        SetEvent(sampled);
+        for (HANDLE h : builders) WaitForSingleObject(h, INFINITE), CloseHandle(h);
+        for (HANDLE h : {worker, finder})
+            if (h) WaitForSingleObject(h, INFINITE), CloseHandle(h);
+        CloseHandle(sampled);
+    }
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+
+    // Same site, same map, same arrays.
+    bool current() const {
+        const auto& g = ground.surface.grid;
+        return g.w == width && g.h == height && g.x0 == originX && g.z0 == originZ;
+    }
+
+    // Once per simulation step. Returns false when the ground can't be read.
+    bool step(double seconds) {
+        if (!ground.open(site, engine.ground) || !current()) return false;
+        struct Count {
+            Session& s;
+            Timer timer{};
+            ~Count() {
+                const double ms = timer.ms();
+                s.tickMs += ms, s.worst = std::max(s.worst, ms), ++s.ticks;
+            }
+        } count{*this};
+        clock += seconds;
+        clockMs = int64_t(clock * 1000);
+        stepMs += (std::min(sinceStep.ms(), 250.) - stepMs) * .01;
+        sinceStep = {};
+        linked = link.limited;
+        if (stage == Stage::Rebuilding) return finish(), true;
+        if (stage == Stage::Failed) return true;
+        if (riversDone && !ground.rivers) {
+            ground.rivers = &rivers;
+            for (int b = 0; b < int(active.size()); ++b)
+                if (active[b]) queue(b);
+        }
+        if (clock >= nextOutlets) readOutlets(), nextOutlets = clock + 2;
+        watchWater(seconds);
+        watchGround();
+        write(seconds);
+        return true;
+    }
+
+    // Compare the rebuilt original ground with the live ground. Useful on an untouched map.
+    void compare(double& same, double& median, double& largest) const {
+        std::vector<float> d;
+        size_t equal = 0, n = original.size();
+        largest = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float e = std::abs(ground.column[i].height() - original[i]);
+            equal += e < .002f;
+            largest = std::max(largest, double(e));
+            if (i % 16 == 0) d.push_back(e);
+        }
+        std::nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
+        median = d[d.size() / 2];
+        same = double(equal) / double(n);
+    }
+    bool rebuild(int block, Cell* out) const {
+        std::memset(out, 0, 1024 * sizeof(Cell));
+        if (engine.lock(site)) return false;
+        struct Unlock {
+            const Session& s;
+            ~Unlock() { s.engine.unlock(s.site); }
+        } unlock{*this};
+        engine.rebuild(site, originX / 32 + block % physicalX, originZ / 32 + block / physicalX, out, nullptr, nullptr, nullptr);
+        return true;
+    }
+    const Ground& live() const { return ground; }
+    Totals report() {
+        Lock lock(gate);
+        return totals;
+    }
+    // Stop cutting and write the remaining changes that fit. Resume if the key is pressed again before completion.
+    void unload(bool yes) { unloadWanted = yes; }
+    bool unloading() const { return unloadWanted; }
+    // Columns the mod writes for each second of the simulation. In co-op it follows the queue, so this is an estimate:
+    // ten sends of 222 columns, less a tenth for cells that don't fit in the last few.
+    // At time-lapse speeds, large one-off cuts can leave a checkerboard of
+    // queued blocks. Allow up to 1,000 columns a tick, subject to the time
+    // limit in write(). The network still controls the pace in co-op.
+    int columnsPerSecond() const {
+        if (linked) return 2000;
+        return speed > 200 || unloadWanted ? 60000 : 15000;
+    }
+
+  private:
+    const Engine engine;
+    const Recipe recipe;         // The map file's own springs and ponds.
+    const std::wstring folder;   // Holds one small file per map with its original rivers.
+    VisitSoil& waiting;            // Only the worker accesses this while the session exists.
+    Ground ground;               // Simulation thread only, after construction.
+    Frame frame;
+    int physicalX{}, width{}, height{}, blocksX{}, blocksZ{}, originX{}, originZ{};
+    HANDLE worker{}, finder{};
+    std::vector<HANDLE> builders;
+    HANDLE sampled{};                    // Set once the first builder has looked for a saved copy.
+    std::atomic<int> joined{}, nextBlock{}, buildersLeft{};
+    std::atomic<bool> restored{};        // The original map is complete. Set by the last builder.
+    std::vector<uint8_t> sampledBlock;   // Blocks the first builder already made. Written before `sampled`.
+    uint64_t groundKey{};                // Names the saved copy. Written before `sampled`.
+    Timer rebuildTimer;
+    std::atomic<bool> stop{}, scanned{}, unloadWanted{}, linked{};
+    std::atomic<int64_t> clockMs{};
+    std::vector<float> original;     // Filled while Rebuilding, then constant.
+    std::vector<uint8_t> rivers;     // Written by the finder before riversDone, then constant.
+    // Swap complete depth surveys. The game and the solver never access the same buffer at once.
+    std::vector<WaterSample> seen, nextWater, reading;
+    bool waterReady{};               // Guarded by `gate` with nextWater.
+    SRWLOCK gate = SRWLOCK_INIT;
+    Totals totals{};                 // Guarded by `gate`.
+    SedimentBudget sediment;         // Physics thread only.
+    Recycler recycler;               // Physics thread only.
+    Turns turns;                     // Physics thread only.
+    std::deque<Sample> inbox;       // Guarded by `gate`: simulation thread to worker.
+    std::vector<Job> jobs;           // Guarded by `gate`: worker to simulation thread.
+    std::vector<Outlet> outlets;     // Guarded by `gate`: the springs and drains that run now.
+    std::atomic<int> outletVersion{};
+
+    // ---- Simulation thread.
+    double clock{}, credit{}, depthRow{}, nextOutlets{};
+    Timer sinceStep;
+    std::vector<uint8_t> wet, active, queued;
+    std::vector<uint32_t> look;      // Second at which each active block was last read in full.
+    std::vector<double> sum;         // Sum of heights at the last look, to notice changes.
+    std::vector<int> details;
+    size_t detailHead{}, sweep{}, activeSweep{}, jobHead{};
+    int depthPasses{}, cellHead{};
+    bool swept{};
+    std::vector<int> activeList;
+    std::vector<Job> doing;
+    Sample answer{}, overview{}, detail{};  // Only the game thread reads the live columns.
+
+    void queue(int b) {
+        if (!queued[b]) queued[b] = 1, details.push_back(b);
+    }
+    void post(Sample& s) {
+        Lock lock(gate);
+        inbox.push_back(std::move(s));
+    }
+    // Springs that players switch off, move, or tune with Grade Tools change this list and not the recipe.
+    void readOutlets() {
+        const auto list = Peek<GameList>(site + 0x244C0);
+        const size_t n = std::min<size_t>(list.count(sizeof(Outlet)), original.size());
+        std::vector<Outlet> now(n);
+        if (n) std::memcpy(now.data(), reinterpret_cast<const void*>(list.first), n * sizeof(Outlet));
+        Lock lock(gate);
+        if (outletVersion && now.size() == outlets.size() && (!n || !std::memcmp(now.data(), outlets.data(), n * sizeof(Outlet)))) return;
+        outlets = std::move(now);
+        ++outletVersion;
+    }
+    // Cover the whole depth map every two seconds.
+    void watchWater(double seconds) {
+        const int from = int(depthRow);
+        depthRow += frame.rows * seconds / 2;
+        const int to = std::min(frame.rows, int(depthRow));
+        ground.depths(from, to, seen, wet);
+        if (to < frame.rows) return;
+        {
+            Lock lock(gate);
+            nextWater.swap(seen);
+            waterReady = true;
+        }
+        depthRow = 0;
+        ++depthPasses;
+        activeList.clear();
+        // Grow one halo only around wet blocks. A full native survey has
+        // sixteen times as many blocks as the coarse grid.
+        if (ground.native) {
+            for (int b = 0; b < int(wet.size()); ++b) {
+                if (!wet[b]) continue;
+                --wet[b];
+                const int z = b / blocksX, x = b % blocksX;
+                for (int dz = std::max(0, z - 1); dz <= std::min(blocksZ - 1, z + 1); ++dz)
+                    for (int dx = std::max(0, x - 1); dx <= std::min(blocksX - 1, x + 1); ++dx)
+                        active[size_t(dz) * blocksX + dx] |= 2;
+            }
+            for (int b = 0; b < int(active.size()); ++b) {
+                if (active[b] == 2) queue(b);
+                active[b] >>= 1;
+                if (active[b]) activeList.push_back(b);
+            }
+            return;
+        }
+        for (int b = 0; b < int(wet.size()); ++b) {
+            const int z = b / blocksX, x = b % blocksX;
+            bool on = false;
+            for (int dz = std::max(0, z - 1); dz <= std::min(blocksZ - 1, z + 1); ++dz)
+                for (int dx = std::max(0, x - 1); dx <= std::min(blocksX - 1, x + 1); ++dx) on |= wet[size_t(dz) * blocksX + dx] != 0;
+            if (on && !active[b]) queue(b);
+            active[b] = on;
+            if (on) activeList.push_back(b);
+        }
+        for (auto& w : wet)
+            if (w) --w;
+    }
+    void glance(int b) {
+        ground.glance(b, overview);
+        double total = 0;
+        for (const auto& spot : overview.spot) total += spot.z;
+        const bool moved = std::abs(total - sum[b]) > 1e-3;
+        sum[b] = total;
+        if (!active[b]) {
+            if (moved) post(overview);
+        } else if (moved || uint32_t(clock) > look[b] + 30)
+            queue(b);
+    }
+    void watchGround() {
+        if (!depthPasses) return;
+        const Timer timer;
+        const double limit = scanned ? .3 : 1.5;
+        for (int turn = 0; timer.ms() < limit; ++turn) {
+            if (detailHead < details.size()) {
+                const int b = details[detailHead++];
+                queued[b] = 0;
+                look[b] = uint32_t(clock);
+                ground.inspect(b, uint32_t(clock), detail);
+                post(detail);
+                if (detailHead == details.size()) details.clear(), detailHead = 0;
+            } else if (!swept) {
+                glance(int(sweep++));
+                if (sweep == wet.size()) sweep = 0, swept = true;
+            } else {
+                scanned = true;
+                // Look at land near water about four times as often as at dry land.
+                if (turn > (ground.native ? 640 : 40)) break;
+                if (turn % 4 && !activeList.empty()) {
+                    if (activeSweep >= activeList.size()) activeSweep = 0;
+                    glance(activeList[activeSweep++]);
+                } else {
+                    glance(int(sweep++));
+                    if (sweep == wet.size()) sweep = 0;
+                }
+            }
+        }
+    }
+    void write(double seconds) {
+        if (jobHead == doing.size()) {
+            doing.clear();
+            jobHead = 0;
+            cellHead = 0;
+            Lock lock(gate);
+            doing.swap(jobs);
+        }
+        if (doing.empty()) {
+            credit = 0;
+            return;
+        }
+        const double grant = columnsPerSecond() * seconds;
+        credit = std::min(credit + grant, 2 * grant);
+        // The game folds changed columns into the ground a little later. Wait for it before the ground refuses more.
+        if (ground.surface.pending() + 4096 > gt::earth::Surface::capacity / 2) return;
+        const int unit = ground.native ? 1 : 16;
+        const auto room = [&] { return link.limited ? link.room >= unit && link.fits(ground.physical(doing[jobHead].block)) : credit >= unit; };
+        if (!room()) return;
+        const auto& g = ground.surface.grid;
+        if (!hover::ReadPipes(ground.surface.pipes, site, g, {1, 0}, g.size, g.size)) return;
+        const Timer timer;
+        const auto may = [&] { return room() && (link.limited || timer.ms() < 1.25); };
+        while (jobHead < doing.size() && may()) {
+            const Job& job = doing[jobHead];
+            for (; cellHead < 64 && may(); ++cellHead) {
+                const float want = job.change[cellHead];
+                if (!want) continue;
+                answer.asked |= uint64_t(1) << cellHead;
+                const int r = job.block / blocksX * 8 + cellHead / 8, c = job.block % blocksX * 8 + cellHead % 8;
+                int written = 0;
+                uint32_t column[16];
+                bool lostContact = false;
+                const float made = ground.change(r, c, want, job.shape[cellHead], column, written, &lostContact);
+                answer.made[cellHead] = made;
+                credit -= std::max(written, 1);
+                if (link.limited) {
+                    for (int i = 0; i < written; ++i) link.add(ground.physical(job.block), int(column[i] / width % 32 * 32 + column[i] % width % 32));
+                    if (!written) --link.room;
+                }
+                ground.shutUntil[size_t(r) * frame.cols + c].record(uint32_t(clock), want, made, lostContact && stage == Stage::Running,
+                                                                    stage == Stage::Unloading ? refusalWait : 60);
+                const double volume = double(made) * frame.dx * frame.dx;
+                Lock lock(gate);
+                (made < 0 ? totals.cut : totals.fill) += std::abs(volume);
+            }
+            if (cellHead < 64) return;
+            ground.inspect(job.block, uint32_t(clock), answer);
+            answer.wrote = true;
+            look[job.block] = uint32_t(clock);
+            post(answer);
+            answer = {};
+            cellHead = 0;
+            ++jobHead;
+        }
+    }
+
+    // Start the physics once the builders are done.
+    void finish() {
+        if (!restored) return;
+        for (HANDLE h : builders) WaitForSingleObject(h, INFINITE), CloseHandle(h);
+        builders.clear();
+        stage = Stage::Scanning;
+        worker = CreateThread(nullptr, 0, [](void* p) -> DWORD { static_cast<Session*>(p)->guarded(&Session::physics); return 0; }, this, 0, nullptr);
+        if (!worker) throw 2;
+        SetThreadPriority(worker, THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    // ---- Builder threads. They call the game only while they hold its shared lock, and the mod ends them before the
+    // game frees the site.
+    static void fnv(uint64_t& key, const void* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) key = (key ^ static_cast<const uint8_t*>(p)[i]) * 1099511628211ull;
+    }
+    bool make(int block, Cell* cells) const {
+        while (!rebuild(block, cells)) {
+            if (stop) return false;
+            Sleep(1);
+        }
+        return true;
+    }
+    // Whole millimeters, as in the saved copy, so that the map's rivers have the same name on every visit.
+    void put(int block, const Cell* cells) {
+        for (int i = 0; i < 1024; ++i) {
+            const int z = block / physicalX * 32 + i / 32, x = block % physicalX * 32 + i % 32;
+            const float h = cells[i].height();
+            if (z < height && x < width) original[size_t(z) * width + x] = std::abs(h) < 1e6f ? float(double(std::llround(double(h) * 1000)) / 1000) : h;
+        }
+    }
+    // The first builder makes 16 blocks spread over the map. Their heights name the saved copy, so a changed map gets a
+    // fresh rebuild. The others wait for it, then share out the remaining blocks.
+    void build(int me) {
+        static thread_local std::array<Cell, 1024> cells;
+        const int last = int(sampledBlock.size());
+        if (me == 0) {
+            uint64_t key = 14695981039346656037ull;
+            for (int v : {width, height, originX, originZ}) fnv(key, &v, sizeof v);
+            const int samples = std::min(16, last);
+            for (int k = 0; k < samples; ++k) {
+                const int b = int(int64_t(k) * last / samples);
+                if (!make(b, cells.data())) break;
+                put(b, cells.data());
+                sampledBlock[b] = 1;
+                ++rebuilt;
+                for (const auto& c : cells) {
+                    const float h = c.height();
+                    fnv(key, &h, sizeof h);
+                }
+            }
+            groundKey = key;
+            if (!stop && loadGround()) fromCopy = true;
+            SetEvent(sampled);
+        } else {
+            WaitForSingleObject(sampled, INFINITE);
+        }
+        if (!fromCopy)
+            for (int b; !stop && (b = nextBlock++) < last;)
+                if (!sampledBlock[b] && make(b, cells.data())) put(b, cells.data()), ++rebuilt;
+        if (--buildersLeft || stop) return;
+        if (!fromCopy) saveGround();
+        // Allocate the full depth surveys off the game thread before publishing the map.
+        const size_t countCells = size_t(frame.rows) * frame.cols;
+        seen.resize(countCells);
+        nextWater.resize(countCells);
+        reading.resize(countCells);
+        ground.shutUntil.resize(countCells);
+        if (ground.native) ground.nativeShore.assign(countCells, -INFINITY);
+        else {
+            ground.moved.resize(wet.size());
+            ground.shore.resize(countCells);
+        }
+        rebuildMs = rebuildTimer.ms();
+        restored = true;
+    }
+
+    // ---- Saved copies of each map's original ground, in mod_configs\rak_erosion. Heights are whole millimeters, stored
+    // as zigzag varints of the change from the column to the west: about 1 byte a column.
+    struct GroundHeader {
+        char tag[8]{'G', 'R', 'O', 'U', 'N', 'D', '0', '1'};
+        uint64_t key{};
+        int w{}, h{};
+    };
+    std::wstring groundPath() const {
+        wchar_t name[40];
+        swprintf_s(name, L"\\%016llx.ground", groundKey);
+        return folder + name;
+    }
+    bool loadGround() {
+        if (folder.empty()) return false;
+        std::vector<uint8_t> bytes;
+        if (FILE* f = _wfsopen(groundPath().c_str(), L"rb", _SH_DENYWR)) {
+            if (_fseeki64(f, 0, SEEK_END) == 0) {
+                const int64_t n = _ftelli64(f);
+                if (n > int64_t(sizeof(GroundHeader)) && n < int64_t(original.size()) * 10 + 64 && _fseeki64(f, 0, SEEK_SET) == 0) {
+                    bytes.resize(size_t(n));
+                    if (fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) bytes.clear();
+                }
+            }
+            fclose(f);
+        }
+        GroundHeader want, was;
+        want.key = groundKey, want.w = width, want.h = height;
+        if (bytes.size() < sizeof was) return false;
+        std::memcpy(&was, bytes.data(), sizeof was);
+        if (std::memcmp(&was, &want, sizeof want)) return false;
+        std::vector<float> heights(original.size());
+        size_t at = sizeof was;
+        int64_t mm = 0;
+        for (size_t i = 0; i < heights.size(); ++i) {
+            if (i % width == 0) mm = 0;
+            uint64_t v = 0;
+            for (int shift = 0;; shift += 7) {
+                if (at >= bytes.size() || shift > 63) return false;
+                const uint8_t b = bytes[at++];
+                v |= uint64_t(b & 127) << shift;
+                if (!(b & 128)) break;
+            }
+            mm += int64_t(v >> 1) ^ -int64_t(v & 1);
+            heights[i] = float(double(mm) / 1000);
+        }
+        if (at != bytes.size()) return false;
+        original.swap(heights);
+        return true;
+    }
+    void saveGround() const {
+        GroundHeader head;
+        head.key = groundKey, head.w = width, head.h = height;
+        std::vector<uint8_t> bytes(reinterpret_cast<const uint8_t*>(&head), reinterpret_cast<const uint8_t*>(&head + 1));
+        bytes.reserve(original.size() * 2);
+        int64_t mm = 0;
+        for (size_t i = 0; i < original.size(); ++i) {
+            if (!std::isfinite(original[i]) || std::abs(original[i]) > 1e6f) return;
+            if (i % width == 0) mm = 0;
+            const int64_t now = std::llround(double(original[i]) * 1000), d = now - mm;
+            mm = now;
+            for (uint64_t v = (uint64_t(d) << 1) ^ uint64_t(d >> 63);; v >>= 7) {
+                if (v < 128) {
+                    bytes.push_back(uint8_t(v));
+                    break;
+                }
+                bytes.push_back(uint8_t(v | 128));
+            }
+        }
+        keep(folder, groundPath(), bytes);
+    }
+
+    // ---- Background threads.
+    void guarded(void (Session::*run)()) {
+        try {
+            (this->*run)();
+        } catch (...) {
+            stage = Stage::Failed;
+        }
+    }
+    std::vector<float> originalCells(const Frame& grid) const {
+        std::vector<float> z(size_t(grid.rows) * grid.cols);
+        for (int r = 0; r < grid.rows; ++r)
+            for (int c = 0; c < grid.cols; ++c) {
+                float total = 0;
+                int n = 0;
+                for (int i = 0; i < 16; ++i) {
+                    const int y = r * 4 + i / 4, x = c * 4 + i % 4;
+                    if (y < height && x < width) total += original[size_t(y) * width + x], ++n;
+                }
+                z[size_t(r) * grid.cols + c] = total / n;
+            }
+        return z;
+    }
+    void find() {
+        // The original river mask and cache always use four columns per side.
+        const Frame grid{(height + 3) / 4, (width + 3) / 4, ground.native ? frame.dx * 4 : frame.dx, frame.x0, frame.z0};
+        const auto z = originalCells(grid);
+        // Include the grid transform and the flow model. Old river masks
+        // used different currents and can misclassify packed ground.
+        uint64_t key = 14695981039346656037ull;
+        const auto mix = [&](const void* p, size_t n) { fnv(key, p, n); };
+        const float transform[] = {grid.dx, grid.x0, grid.z0};
+        mix(transform, sizeof transform);
+        for (float v : z) {
+            const int cm = int(std::lround(v * 100));
+            mix(&cm, sizeof cm);
+        }
+        for (const auto& s : recipe.springs) mix(&s, sizeof s);
+        for (const auto& p : recipe.ponds) mix(&p.x, 16), mix(p.outline.data(), p.outline.size() * sizeof p.outline[0]);
+        mix(&recipe.openEdge, 1);
+        struct Header {
+            char tag[8]{'R', 'I', 'V', 'E', 'R', 'S', '0', '3'};
+            uint64_t key{};
+            int rows{}, cols{};
+        } head;
+        head.key = key, head.rows = grid.rows, head.cols = grid.cols;
+        wchar_t name[40];
+        swprintf_s(name, L"\\%016llx.rivers", key);
+        const auto path = folder + name;
+        std::vector<uint8_t> mask(z.size());
+        if (FILE* f = folder.empty() ? nullptr : _wfsopen(path.c_str(), L"rb", _SH_DENYWR)) {
+            Header was{};
+            const bool good = fread(&was, sizeof was, 1, f) == 1 && !std::memcmp(&was, &head, sizeof head) &&
+                              fread(mask.data(), 1, mask.size(), f) == mask.size();
+            fclose(f);
+            if (good) {
+                rivers = std::move(mask);
+                riversCached = riversDone = true;
+                return;
+            }
+        }
+        if (!findRivers(grid, recipe, z, stop, mask, &riverMinutes)) return;
+        rivers = std::move(mask);
+        riversDone = true;
+        std::vector<uint8_t> bytes(reinterpret_cast<const uint8_t*>(&head), reinterpret_cast<const uint8_t*>(&head + 1));
+        bytes.insert(bytes.end(), rivers.begin(), rivers.end());
+        keep(folder, path, bytes);
+    }
+
+    // Bring the physics up to date with the game.
+    void take(World& w, std::deque<Sample>& batch, std::vector<int>& busy, float fast) {
+        batch.clear();
+        {
+            Lock lock(gate);
+            batch.swap(inbox);
+        }
+        for (auto& s : batch) {
+            // Until a block's answer arrives, other readings of it can show half of the change.
+            if (s.wrote) busy[s.block] = 0;
+            else if (busy[s.block]) continue;
+            const int by = s.block / blocksX * 8, bx = s.block % blocksX * 8;
+            for (int k = 0; k < 64; ++k) {
+                const int i = w.at(by + k / 8, bx + k % 8);
+                Spot& p = s.spot[k];
+                w.f[Z][i] = p.z;
+                if (s.detail && !p.portions.empty()) w.portions[i] = std::move(p.portions);
+                else if (!w.portions.empty()) w.portions.erase(i);
+                if (!s.detail || p.z >= offMap) {
+                    w.f[K][i] = 0;
+                    continue;
+                }
+                if (float& e = w.f[EDGE][i]; e >= 0) e = std::max(p.edge, std::min(e, spill));  // Under 0: the map closes this edge.
+                float& acc = w.f[ACC][i];
+                acc -= s.made[k];
+                // The river falls while the soil settles, and leaves changes planned for its banks on dry ground.
+                if ((s.asked >> k & 1) && !s.made[k] && stage == Stage::Unloading)
+                    tries[size_t(by + k / 8) * frame.cols + bx + k % 8] += Relief::lastPasses / 2;
+                if (acc >= -1e-5f) {
+                    w.f[PEAK][i] = 0;
+                    if (!w.failurePath.empty()) w.failurePath[i] = 0;
+                }
+                w.f[MOVED][i] += s.made[k];
+                w.f[K][i] = p.rate * fast;
+                // The rest of a cut that was planned for looser soil must not go into the firmer soil now on top.
+                const bool firmer = p.threshold > w.f[TC][i] && w.f[PEAK][i] <= p.threshold;
+                w.f[TC][i] = p.threshold;
+                w.f[MIX][i] = p.mix;
+                w.f[LAG][i] = p.lag;
+                w.f[ZMIN][i] = p.z - p.room;
+                w.f[SHUT][i] = p.shut;
+                w.f[SAND][i] = p.sandy;
+                sediment.limit(w, i, firmer ? 0 : p.room);
+                w.f[DEP][i] = std::clamp(w.f[DEP][i], 0.f, std::max(0.f, p.room + acc));
+                w.f[DEPS][i] = std::min(w.f[DEPS][i], w.f[DEP][i]);
+            }
+        }
+        sediment.reconcile(w);
+    }
+    bool copyWater(World& w) {
+        {
+            Lock lock(gate);
+            if (!waterReady) return false;
+            reading.swap(nextWater);
+            waterReady = false;
+        }
+        for (int r = 0; r < frame.rows; ++r)
+            for (int c = 0; c < frame.cols; ++c)
+                w.observe(w.at(r, c), reading[size_t(r) * frame.cols + c]);
+        return true;
+    }
+    void connect(World& w) {
+        std::memset(w.f[SRC], 0, w.size() * 4);
+        std::fill(w.f[LEVEL], w.f[LEVEL] + w.size(), -1e9f);
+        {
+            Lock lock(gate);
+            for (const auto& o : outlets) {
+                const int c = o.x - originX, r = o.z - originZ;
+                if (c < 0 || c >= width || r < 0 || r >= height || !std::isfinite(o.rate) || !std::isfinite(o.level)) continue;
+                const int i = ground.native ? w.at(r, c) : w.at(r / 4, c / 4);
+                if (o.rate > 0) w.f[SRC][i] += o.rate / (frame.dx * frame.dx);
+                else w.f[LEVEL][i] = std::max(o.level, -1e7f);
+            }
+        }
+        w.mark();
+        recycler.connect(w);
+    }
+
+    // ---- Soil off the map.
+    void loadSoil(const World& w) {
+        if (waiting.key != groundKey) return;
+        const auto& entries = waiting.entries;
+        double total = 0;
+        for (const auto& e : entries) total += e.sand + e.mud;
+        if (!(total > 0)) return;
+        // Return no more soil than this ground has lost.
+        double lost = 0;
+        for (int r = 0; r < frame.rows; ++r)
+            for (int i = w.at(r, 0), e = i + frame.cols; i < e; ++i)
+                if (w.f[Z][i] < 1e5f) lost += double(recycler.original[i]) - w.f[Z][i];
+        const double area = double(frame.dx) * frame.dx, share = std::clamp(lost * area / total, 0., 1.) / area;
+        const int per = ground.native ? 1 : 4;
+        for (const auto& e : entries) {
+            const bool placed = e.x >= 0 && e.z >= 0 && e.x < width && e.z < height;
+            recycler.add(w, placed ? w.at(e.z / per, e.x / per) : -1, e.sand * share, e.mud * share);
+        }
+    }
+    // Include the soil still in the water, less the changes that never reached the ground.
+    void saveSoil(const World& w) {
+        recycler.collect(w, true);
+        count(w);
+        const auto t = report();
+        double sand = 0, load = 0;
+        for (int r = 0; r < frame.rows; ++r)
+            for (int i = w.at(r, 0), e = i + frame.cols; i < e; ++i) sand += w.f[S][i], load += double(w.f[S][i]) + w.f[M][i];
+        const double area = double(frame.dx) * frame.dx, extra = t.water + t.balance, mix = load > 0 ? sand / load : 0;
+        const int per = ground.native ? 1 : 4;
+        std::vector<SoilEntry> entries{{-1, -1, recycler.strayed.sand * area + extra * mix, recycler.strayed.mud * area + extra * (1 - mix)}};
+        for (const auto& s : recycler.sources)
+            if (s.sand || s.mud)
+                entries.push_back({(s.cell % w.stride - 8) * per, (s.cell / w.stride - 1) * per, s.sand * area, s.mud * area});
+        waiting = {groundKey, std::move(entries)};
+    }
+    void physics() {
+        finder = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+            try { static_cast<Session*>(p)->find(); } catch (...) {}  // Without it, packed riverbeds wear slowly.
+            return 0;
+        }, this, 0, nullptr);
+        if (finder) SetThreadPriority(finder, THREAD_PRIORITY_LOWEST);
+
+#ifdef RAK_EROSION_CUDA
+        Gpu gpu;
+        if (ground.native) {
+            if (!gpu.open()) {
+                deviceError = gpu.error();
+                backend = -1;
+                return;
+            }
+            backend = 1;
+        }
+#endif
+        World w(frame.rows, frame.cols);
+        closeEdges(w, frame, recipe);
+        std::deque<Sample> batch;
+        std::vector<int> busy(size_t(blocksX) * blocksZ, 0);  // Columns on their way to each block, roughly.
+        float fast = speed;
+        while (!scanned) {
+            if (stop) return;
+            take(w, batch, busy, fast);
+            Sleep(10);
+        }
+        take(w, batch, busy, fast);
+        copyWater(w);
+        std::memcpy(w.f[H], w.f[SEEN], w.size() * 4);
+        int plumbed = outletVersion;
+        connect(w);
+        w.prime();
+        Params p = defaults(fast);
+        p.dx = frame.dx;
+        const float hold = p.hold, step = p.step;
+        int crowded = 0;     // Rises while the co-op link can't keep up with the water.
+        bool rough = false;  // Increase the threshold for scheduling a block from 2 to 10 cm.
+        const auto simulate = [&] {
+#ifdef RAK_EROSION_CUDA
+            if (backend == 1) {
+                if (gpu.advance(w, p, true)) {
+                    gpuMs = gpu.lastMs;
+                    return;
+                }
+                // Keep the sediment inventory and pending writes if CUDA fails midstream.
+                deviceError = gpu.error();
+                backend = -2;
+            }
+#endif
+            advance(w, p, true);
+        };
+        // Let the currents develop before they can move soil.
+        stage = Stage::Settling;
+        for (int s = 0; s < (ground.native ? 20 : warmupSeconds); s += p.tick) {
+            if (stop) return;
+            take(w, batch, busy, fast);
+            copyWater(w);
+            simulate();
+            warmed = (s + p.tick) * (ground.native ? warmupSeconds / 20 : 1);
+        }
+        {
+            const auto means = ground.native ? std::vector<float>{} : originalCells(frame);
+            const auto& was = ground.native ? original : means;
+            recycler.original.assign(w.size(), 0);
+            for (int r = 0; r < frame.rows; ++r)
+                std::memcpy(&recycler.original[w.at(r, 0)], &was[size_t(r) * frame.cols], frame.cols * sizeof(float));
+        }
+        loadSoil(w);
+        struct Keep {  // However this visit ends.
+            Session& s;
+            const World& w;
+            ~Keep() {
+                try { s.saveSoil(w); } catch (...) {}
+            }
+        } keepSoil{*this, w};
+        stage = Stage::Running;
+        std::vector<std::pair<float, int>> score;
+        std::vector<Job> out;
+        std::vector<int> ending;      // Blocks to write while unloading.
+        int64_t next = clockMs + p.tick * 1000, report = next;
+        w.flowMs = w.tickMs = 0;
+        int steps = 0, late = 0, traced = 0;
+        for (;;) {
+            while (clockMs < next) {
+                if (stop) return;
+                Sleep(5);
+            }
+            if (stop) return;
+            if (const int64_t behind = clockMs - next; behind > 10000) late += int(behind / 1000), next = clockMs;
+            next += p.tick * 1000;
+            if (const float want = speed; want != fast) {
+                for (size_t i = 0; i < w.size(); ++i) w.f[K][i] *= want / fast;
+                fast = want;
+                const Params now = defaults(fast);
+                p.kdep = now.kdep, p.cmax = now.cmax;
+            }
+            take(w, batch, busy, fast);
+            if (unloadWanted) {
+                const bool fresh = copyWater(w);
+                if (stage != Stage::Unloading) begin(w, p, busy, ending);
+                else if (fresh) prioritize(w, busy, ending);
+                if (flush(w, p, busy, ending)) {
+                    stage = Stage::Done;
+                    return;
+                }
+                // With no flow calculation left, check small final writes more often.
+                next = clockMs + (std::accumulate(busy.begin(), busy.end(), 0) < columnsPerSecond() ? 125 : 1000);
+                continue;
+            }
+            if (stage == Stage::Unloading) stage = Stage::Running;  // Switched on again before the soil was all written.
+            copyWater(w);
+            if (const int v = outletVersion; v != plumbed) plumbed = v, connect(w);
+            simulate();
+            const auto from = std::chrono::steady_clock::now();
+            if (traced++ % 5 == 0) recycler.survey(w);
+            recycler.collect(w);
+            if (recycle) recycler.feed(w, p);
+            plan(w, p);
+            soften(w, p);
+            settle(w, p, score);
+            const bool all = choose(w, p, score, busy, out);
+            crowded = std::clamp(crowded + (linked && !all ? 1 : -1), 0, 30);
+            if (crowded == 0 || crowded == 30) rough = crowded > 0;
+            p.hold = rough ? .25f : hold, p.step = rough ? .10f : step;
+            w.tickMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+            ++steps;
+            if (clockMs < report) continue;
+            report = clockMs + 10000;
+            count(w);
+            Lock lock(gate);
+            totals.flowMs = (w.flowMs + w.tickMs) / (steps * p.tick);
+            totals.active = int(w.use.size()), totals.late = late;
+            w.flowMs = w.tickMs = 0;
+            steps = 0;
+        }
+    }
+    // Soil in the water, soil off the map, and changes still planned, for the log.
+    void count(const World& w) {
+        double water = 0, left = 0, cuts = 0, fills = 0, dry = 0;
+        for (int r = 0; r < frame.rows; ++r)
+            for (int i = w.at(r, 0), e = i + frame.cols; i < e; ++i) {
+                water += double(w.f[S][i]) + w.f[M][i], left += w.exported(i);
+                const float acc = w.f[ACC][i];
+                cuts += std::max(0.f, -acc);
+                fills += std::max(0.f, acc);
+                if (acc > 0 && w.f[SEEN][i] <= .002f) dry += acc;
+            }
+        const double area = double(frame.dx) * frame.dx;
+        Lock lock(gate);
+        totals.water = water * area, totals.left = (left - recycler.returned) * area;
+        totals.returned = recycler.returned * area, totals.held = recycler.waiting() * area;
+        totals.pending = (cuts + fills + std::abs(sediment.owed)) * area;
+        totals.balance = (fills - cuts - sediment.owed) * area;
+        totals.dry = dry * area;
+        totals.refused = sediment.refused * area;
+    }
+
+    // ---- Unloading, on the physics thread.
+    static constexpr float tiny = 1e-4f;  // Changes under 0.1 mm a cell aren't worth a write.
+    static constexpr uint32_t refusalWait = 10;  // Seconds until the second and last try of a change that the game refused.
+    std::vector<uint8_t> tries;  // Final writes tried on each cell. A refused one counts as half of the limit.
+    std::vector<int> layers;  // Keep adjacent blocks near the same pass, even through a slow link.
+    // A cut can span all 16 columns. Fills need at least half a millimeter per column.
+    int cost(float change) const {
+        if (ground.native) return 1;
+        return change < 0 ? 16 : int(std::ceil(std::min(16.f, change * 16 / thin)));
+    }
+    double remaining(float change) const {
+        return cost(change) * (change > Relief::lift ? std::ceil(change / Relief::lift) : 1.);
+    }
+    // Visit the flow cells of block `b` that lie on the map: k is 0 to 63, i is the index in the world, and `cell` the
+    // index in a plain row-by-row array.
+    template <class Visit> void each(const World& w, int b, Visit visit) const {
+        const int by = b / blocksX * 8, bx = b % blocksX * 8;
+        for (int k = 0; k < 64; ++k) {
+            const int r = by + k / 8, c = bx + k % 8;
+            if (r < frame.rows && c < frame.cols) visit(k, w.at(r, c), size_t(r) * frame.cols + c);
+        }
+    }
+    // Write the largest changes first. A survey can reveal a new channel while the
+    // queue drains, so refresh the set of wet blocks before redirecting any fills.
+    double prioritize(const World& w, const std::vector<int>& busy, std::vector<int>& ending) const {
+        std::vector<std::pair<float, int>> work;
+        double columns = 0;
+        for (int b = 0; b < blocksX * blocksZ; ++b) {
+            float total = 0;
+            bool wetBlock = false;
+            each(w, b, [&](int, int i, size_t) {
+                const float acc = w.f[ACC][i];
+                wetBlock |= w.f[SEEN][i] > .002f;
+                if (std::abs(acc) > tiny) total += std::abs(acc), columns += remaining(acc);
+            });
+            // Pending replies and redirected deposits can reach initially empty blocks.
+            if (total > 0 || busy[b] || wetBlock) work.push_back({-total, b});
+        }
+        std::sort(work.begin(), work.end());
+        ending.clear();
+        for (const auto& item : work) ending.push_back(item.second);
+        return columns;
+    }
+    void begin(World& w, const Params& p, const std::vector<int>& busy, std::vector<int>& ending) {
+        count(w);
+        const double held = report().water, dropped = drop(w, p, true) * frame.dx * frame.dx;
+        recycler.collect(w, true);
+        const double columns = prioritize(w, busy, ending);
+        tries.assign(size_t(frame.rows) * frame.cols, 0);
+        layers.assign(busy.size(), 0);
+        count(w);
+        {
+            Lock lock(gate);
+            totals.dropped = dropped, totals.carried = std::max(0., held - dropped - totals.water), totals.columns = columns;
+        }
+        stage = Stage::Unloading;
+    }
+    // Cancel refused cuts against pending deposits. Spread refused fills across wet
+    // neighbors before scheduling any writes, even across block boundaries.
+    bool flush(World& w, const Params& p, std::vector<int>& busy, std::vector<int>& ending) {
+        int budget = ahead(p, busy);
+        bool work = std::any_of(busy.begin(), busy.end(), [](int n) { return n > 0; });
+        double columns = 0;
+        std::vector<Job> out;
+        const auto open = [&](int i, size_t cell) {
+            return w.accepts(i, w.f[ACC][i]) && w.f[Z][i] < offMap && tries[cell] < Relief::lastPasses;
+        };
+        for (int b : ending) {
+            if (busy[b]) continue;
+            each(w, b, [&](int, int i, size_t cell) {
+                float& cut = w.f[ACC][i];
+                if (!(cut < -tiny) || open(i, cell)) return;
+                each(w, b, [&](int, int j, size_t other) {
+                    const float fill = w.f[ACC][j];
+                    if (!(cut < 0 && fill > 0) || !open(j, other)) return;
+                    const float amount = std::min(fill, -cut);
+                    withdraw(w, j, amount);
+                    cut += amount;
+                });
+            });
+            each(w, b, [&](int, int i, size_t cell) {
+                if (!(w.f[ACC][i] > tiny) || open(i, cell)) return;
+                redirect(w, i, [&](int j) {
+                    const int r = j / w.stride - 1, c = j % w.stride - 8;
+                    return !busy[r / 8 * blocksX + c / 8] && open(j, size_t(r) * frame.cols + c);
+                });
+            });
+        }
+        std::stable_sort(ending.begin(), ending.end(), [&](int a, int b) { return layers[a] < layers[b]; });
+        for (int b : ending) {
+            if (busy[b]) {
+                // Count every remaining layer of the block in the time estimate.
+                each(w, b, [&](int, int i, size_t) {
+                    const float acc = w.f[ACC][i];
+                    if (std::abs(acc) > tiny) columns += remaining(acc);
+                });
+                continue;
+            }
+            Job job;
+            job.block = b;
+            int n = 0, need = 0;
+            each(w, b, [&](int k, int i, size_t cell) {
+                const float acc = w.f[ACC][i];
+                if (!(std::abs(acc) > tiny) || !open(i, cell)) return;
+                job.change[k] = std::min(acc, Relief::lift);
+                if (budget > 0) job.shape[k].sample(w, i, true, ground.native);
+                columns += remaining(acc);
+                ++n, need += cost(acc);
+            });
+            if (!n) continue;
+            work = true;
+            if (budget <= 0) continue;
+            each(w, b, [&](int k, int i, size_t cell) {
+                if (job.change[k] && w.f[ACC][i] <= Relief::lift) ++tries[cell];
+            });
+            ++layers[b];
+            busy[b] = need, budget -= need;
+            out.push_back(job);
+        }
+        count(w);
+        Lock lock(gate);
+        dispatch(out);
+        totals.columns = columns;
+        return !work;
+    }
+
+    // Called with the gate held. Avoid copying all the column profiles
+    // while the game thread waits for the next batch.
+    void dispatch(std::vector<Job>& out) {
+        if (jobs.empty()) jobs.swap(out);
+        else jobs.insert(jobs.end(), out.begin(), out.end());
+    }
+
+    // Columns to hand to the simulation thread now. Two passes' worth stay on the way, so that it never runs dry.
+    int ahead(const Params& p, const std::vector<int>& busy) const {
+        return std::accumulate(busy.begin(), busy.end(), columnsPerSecond() * p.tick * 2, std::minus<>{});
+    }
+    // Send the most urgent blocks, within what the game can take. On a co-op link, they take turns. Returns false when some
+    // had to wait.
+    bool choose(const World& w, const Params& p, std::vector<std::pair<float, int>>& score, std::vector<int>& busy, std::vector<Job>& out) {
+        out.clear();
+        int left = ahead(p, busy);
+        const auto block = [&](int corner) { return (corner / w.stride - 1) / 8 * blocksX + (corner % w.stride - 8) / 8; };
+        if (linked) turns.order(score, block);
+        for (const auto& [urgency, corner] : score) {
+            if (left <= 0) break;
+            Job job;
+            job.block = block(corner);
+            if (busy[job.block]) continue;
+            int n = 0;
+            for (int k = 0; k < 64; ++k) {
+                const int i = corner + k / 8 * w.stride + k % 8;
+                const float acc = w.f[ACC][i];
+                // Also finish a cut that is too small for a normal step but reaches the gravel line.
+                const bool last = acc < -.003f && w.bed(i) - w.f[ZMIN][i] < .003f;
+                if ((std::abs(acc) < p.step / 2 && !last) || !w.accepts(i, acc)) continue;
+                job.change[k] = acc;
+                job.shape[k].sample(w, i, false, ground.native);
+                ++n;
+            }
+            if (!n) continue;
+            busy[job.block] = n * (ground.native ? 1 : 16);
+            left -= busy[job.block];
+            turns.took(job.block);
+            out.push_back(job);
+        }
+        if (!out.empty()) {
+            Lock lock(gate);
+            dispatch(out);
+        }
+        return left > 0;
+    }
+};
+
+}  // namespace erosion
