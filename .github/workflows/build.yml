@@ -1,0 +1,59 @@
+name: Build and test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Hosted runners can compile the shaders but lack the GPU for the hardware tests.
+      - name: Run the CPU and site tests
+        shell: cmd
+        env:
+          EROSION_CPU: '1'
+        run: call build.bat test
+      - name: Build the 25 cm DirectCompute DLL with CPU fallback
+        shell: cmd
+        env:
+          EROSION_DIRECT_ONLY: '1'
+        run: call build.bat
+      - name: Package the mod and verify its version
+        run: python .github/package.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: RakErosion-win64
+          path: build/dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: RakErosion-win64
+      - name: Verify the archive and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check *.sha256
+          gh release create "$GITHUB_REF_NAME" *.zip *.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "RakErosion $GITHUB_REF_NAME" \
+            --notes 'Back up your save and close Dirt Town. Install Dirt Town Mod Loader, then extract the RakErosion ZIP into the game’s mods folder. Press Ctrl+F1 on a site to toggle erosion. This Windows x64 build includes 25 cm DirectCompute and CPU fallback. See the README for requirements and settings.' \
+            --generate-notes
