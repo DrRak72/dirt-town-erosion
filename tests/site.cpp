@@ -768,6 +768,7 @@ void diagnostic(const std::vector<Cell>& first) {
         CHECK(line.find("Self-test") == std::string::npos);
         if (line.find("Performance ") == 0 && line.find("50.0 FPS") != std::string::npos) {
             CHECK(line.find("solver only") != std::string::npos && line.find("0 columns written") != std::string::npos);
+            CHECK(line.find("0 tile updates across 0 writing ticks") != std::string::npos);
             ++summaries;
         }
     }
@@ -1089,6 +1090,79 @@ void recycling(Water& water) {
 }
 
 namespace erosion {
+// Split a job across two ticks. The first cut exposes a dry bank across a 32-column boundary.
+void testNativeWrites() {
+    static std::vector<uint32_t> order;
+    Engine recording = engine;
+    recording.ground.set = [](uintptr_t g, const gt::earth::Address* a, const Cell* c) {
+        order.push_back(a->index);
+        engine.ground.set(g, a, c);
+    };
+    VisitSoil visit;
+    Session s(site, 0, recording, Recipe{}, L"", visit, true);
+    CHECK(WaitForMultipleObjects(DWORD(s.builders.size()), s.builders.data(), TRUE, 10000) == WAIT_OBJECT_0);
+    CHECK(s.restored && s.ground.native && s.frame.dx == .25f);
+    s.stage = Stage::Running;
+    s.link.limited = true;  // Give each tick an exact column limit, independent of the clock.
+    constexpr int row = 264;
+    World w(N, N);
+    std::vector<int> busy(s.ground.blocks());
+    std::deque<Sample> batch;
+    const auto block = [&](int x) { return row / 8 * s.blocksX + x / 8; };
+    const auto plan = [&](int x, float change, bool wet = true) {
+        if (s.jobs.empty() || s.jobs.back().block != block(x)) s.jobs.emplace_back().block = block(x);
+        auto& job = s.jobs.back();
+        job.changed |= 1ull << (x % 8);
+        job.change[x % 8] = change;
+        ++busy[job.block];
+        depth[at(row, x)] = wet ? .125f : 0.f;
+        const int i = w.at(row, x);
+        w.f[Z][i] = ground[at(row, x)].height();
+        w.f[ACC][i] = change;
+        if (change > 0) w.f[DEP][i] = change;
+    };
+    ground[at(row, 31)].base = ground[at(row, 32)].base - .015625f;
+    plan(32, -.0625f);
+    plan(33, .03125f);
+    plan(31, -.03125f, false);
+    s.jobs.back().shape[7].failurePath = 1 << 2;  // One step east to column 32.
+    plan(8, .0625f);
+    plan(40, -.03125f);
+    plan(64, .0625f, false);  // A dry tile with no room for a deposit.
+    const auto before = ground;
+    s.link.room = 1;
+    s.write(1. / 60);
+    CHECK(s.inbox.empty() && s.answer.asked == 1 && busy[block(32)] == 2);
+    CHECK(s.columnsWritten == 1 && s.report().cut == .0625 / 16 && s.report().fill == 0);
+    CHECK(s.writingTicks == 1 && s.tilesWritten == 1);
+    s.link.room = 5;
+    s.write(1. / 60);
+    CHECK(s.inbox.size() == 5 && s.inbox.front().asked == 3 && s.inbox.back().made[0] == 0);
+    CHECK(s.columnsWritten == 5 && order.size() == 5);
+    CHECK(s.writingTicks == 2 && s.tilesWritten == 3);  // Tiles 1, then 1 and 0. Tile 2 refused its fill.
+    CHECK(s.report().cut == .125 / 16 && s.report().fill == .09375 / 16);
+    s.take(w, batch, busy, 1);
+    size_t n = 0;
+    for (int x : {32, 33, 31, 8, 40}) {
+        const auto j = at(row, x);
+        const int i = w.at(row, x);
+        CHECK(order[n++] == j && !busy[block(x)] && !w.f[ACC][i]);
+        CHECK(w.f[Z][i] == ground[j].height() && w.f[MOVED][i] == ground[j].height() - before[j].height());
+    }
+    CHECK(!busy[block(64)] && !std::memcmp(&ground[at(row, 64)], &before[at(row, 64)], sizeof(Cell)));
+    CHECK(w.f[ACC][w.at(row, 64)] == .0625f && w.f[MOVED][w.at(row, 64)] == 0);
+    // An unreadable column must replace any previous survey in this slot.
+    Sample survey;
+    s.ground.inspect(block(32), 0, survey);
+    CHECK(survey.spot[0].z != offMap);
+    auto& base = ground[at(row, 32)].base;
+    const float saved = std::exchange(base, NAN);
+    s.ground.inspect(block(32), 1, survey);
+    base = saved;
+    CHECK(survey.spot[0].z == offMap && survey.spot[0].shut == lockedCell && !survey.spot[0].available);
+    std::puts("native writes preserved the partial job, bank contact, refused fill and exact volumes");
+}
+
 // Drive the two halves of shutdown separately. No GPU or wall clock controls when a reply arrives.
 void testNativeShutdown() {
     VisitSoil visit;
@@ -1303,7 +1377,7 @@ int main(int count, char** words) {
     freeSite[0] = [](uintptr_t s, uintptr_t, uintptr_t, uintptr_t) { return freed = s, uintptr_t{}; };
     netStep = [](uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return net.run(ground), uintptr_t{}; };
     build();
-    if (mode == "native") return testNativeShutdown(), 0;
+    if (mode == "native") return testNativeShutdown(), testNativeWrites(), 0;
     if (mode == "packet") mixedBed();
     const auto first = ground;
     const auto water = std::make_unique<Water>();

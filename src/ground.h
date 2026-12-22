@@ -166,7 +166,10 @@ struct Ground {
     void inspect(int block, uint32_t now, Sample& s) const {
         s.block = block;
         s.detail = true;
-        for (auto& spot : s.spot) spot = {offMap, 0, 0, 0, 0, 0, false, lockedCell};
+        // A full native survey replaces every spot. Only partial blocks need padding.
+        const auto clear = [](Spot& spot) { spot = {offMap, 0, 0, 0, 0, 0, false, lockedCell}; };
+        if (!native || frame.rows % 8 || frame.cols % 8)
+            for (auto& spot : s.spot) clear(spot);
         const bool stuck = locked(block);
         cells(block, [&](int k, int r, int c) {
             const size_t cell = size_t(r) * frame.cols + c;
@@ -176,7 +179,7 @@ struct Ground {
             const bool river = inRiver(r, c);
             if (native) {
                 const float height = column[cell].height();
-                if (!std::isfinite(height)) return;
+                if (!std::isfinite(height)) return clear(s.spot[k]);
                 const auto l = surveySoil(thaw(column[cell], materials, (*original)[cell]), materials, line(uint32_t(cell)),
                                           (*original)[cell], river);
                 s.spot[k] = {height, l.room > 0 ? l.rate : 0, l.threshold, l.lag, l.room, l.sandy, l.mix,

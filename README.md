@@ -4,7 +4,7 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.8.6 shows how much work remains when you stop erosion. It retains 0.8.5's recovery of settled mud and sand from saved terrain and [phiresky's contributions](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing on AMD and Intel GPUs.
+Version 0.8.7 reduces the work to inspect terrain and record edits. It keeps the 25 cm solver, write order, and sediment rules from [0.8.6](https://github.com/DrRak72/dirt-town-erosion/releases/tag/v0.8.6). Thanks to [phiresky](https://github.com/DrRak72/dirt-town-erosion/pull/1) for improvements to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing on AMD and Intel GPUs.
 
 ## What you need
 
@@ -60,6 +60,8 @@ To compare runs, keep the camera, graphics settings, power limit, speed, and GPU
 3. Reload the same starting save. Disable **Solver only**, start erosion, and repeat the measurement. **This run changes terrain.** Stay on the site until shutdown finishes.
 
 Compare the `Performance` lines in `mods/modloader.log`. They report the version, mode, backend, grid spacing, average FPS, frame time, simulated seconds, columns written, and time in the terrain writer. The averages cover the running stage since startup. A zero baseline means the mod had too few frames to estimate it. The writer timing excludes the game's later work to update and draw the terrain.
+
+The log also counts how many 32x32 terrain tiles changed. Each tile counts once per simulation tick with a successful edit, even when several 8x8 solver blocks touch it. Divide tile updates by writing ticks to see how widely the edits spread. The game schedules its own terrain rebuilds separately.
 
 The first comparison measures the cost of surveying and simulating. The second estimates the extra cost of applying changes. Keep the runs short because the solver limits pending cuts and fills, while full erosion changes the ground and water.
 

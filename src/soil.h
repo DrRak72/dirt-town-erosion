@@ -162,6 +162,11 @@ inline void disturb(Cell& c, float moved) {
 // there. Read such a bed as the soil under it, so that water can wear the bed down to today's line. `ground` is the
 // column's original height.
 inline Cell thaw(Cell c, const Materials& m, float ground) {
+    // Only exposed gravel over another layer can be a legacy bed.
+    // Avoid unpacking the strata twice on every other terrain survey.
+    int top = 3;
+    while (top && !(c.thickness[top] > 0)) --top;
+    if (!top || (c.material[top] & 31) != m.gravel) return c;
     Strata s;
     if (!std::isfinite(ground) || !s.from(c) || s.n < 2) return c;
     const int i = s.n - 1;

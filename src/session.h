@@ -97,7 +97,7 @@ class Session {
     // The game callbacks share a lock. Count only the running stage so map
     // preparation and final deposits don't distort the comparison.
     double lastFrame{}, frameTime{}, writeMs{};
-    uint64_t frames{}, columnsWritten{};
+    uint64_t frames{}, columnsWritten{}, writingTicks{}, tilesWritten{};
     void recordFrame(double nowMs) {
         if (stage != Stage::Running || unloadWanted) {
             lastFrame = 0;
@@ -137,6 +137,7 @@ class Session {
         originX = g.x0, originZ = g.z0;
         physicalX = g.blocks;
         sampledBlock.assign(size_t(physicalX) * ((height + 31) / 32), 0);
+        if (!solverOnly) lastWrite.resize(sampledBlock.size());
         // Reserve CPU time for the game and run builders at reduced priority.
         const int threads = std::max(1, int(std::thread::hardware_concurrency()));
         const int count = std::clamp(requested ? requested : threads / 2 - 1, 1, std::min({8, threads, blockCount()}));
@@ -308,6 +309,7 @@ class Session {
     bool swept{};
     std::vector<int> activeList;
     std::vector<Job> doing;
+    std::vector<uint64_t> lastWrite;  // Last writing tick for each 32x32 game tile.
     Sample answer{}, overview{}, detail{};  // Only the game thread reads the live columns.
 
     void queue(int b) {
@@ -413,6 +415,7 @@ class Session {
             }
         }
     }
+    friend void testNativeWrites();
     void write(double seconds) {
         if (jobHead == doing.size()) {
             doing.clear();
@@ -435,37 +438,60 @@ class Session {
         if (!hover::ReadPipes(ground.surface.pipes, site, g, {1, 0}, g.size, g.size)) return;
         const Timer timer;
         const auto may = [&] { return room() && (link.limited || timer.ms() < 1.25); };
+        bool firstWrite = true;
+        // Only this thread advances the two totals. Keep the original order of additions
+        // and publish them with each answer, including a partial job at the end of a tick.
+        double cut, fill;
+        {
+            Lock lock(gate);
+            cut = totals.cut;
+            fill = totals.fill;
+        }
         while (jobHead < doing.size() && may()) {
             Job& job = doing[jobHead];
+            const int tile = ground.physical(job.block);
+            const int row = job.block / blocksX * 8, col = job.block % blocksX * 8;
             while (job.changed && may()) {
                 const int cellHead = std::countr_zero(job.changed);
                 job.changed &= job.changed - 1;
                 const float want = job.change[cellHead];
                 answer.asked |= uint64_t(1) << cellHead;
-                const int r = job.block / blocksX * 8 + cellHead / 8, c = job.block % blocksX * 8 + cellHead % 8;
+                const int r = row + cellHead / 8, c = col + cellHead % 8;
                 int written = 0;
                 uint32_t column[16];
                 bool lostContact = false;
                 const float made = ground.change(r, c, want, job.shape[cellHead], column, written, &lostContact);
-                if (stage == Stage::Running && !unloadWanted) columnsWritten += written;
+                if (written && stage == Stage::Running && !unloadWanted) {
+                    columnsWritten += written;
+                    if (firstWrite) ++writingTicks, firstWrite = false;
+                    if (lastWrite[tile] != writingTicks) lastWrite[tile] = writingTicks, ++tilesWritten;
+                }
                 answer.made[cellHead] = made;
                 credit -= std::max(written, 1);
                 if (link.limited) {
-                    for (int i = 0; i < written; ++i) link.add(ground.physical(job.block), int(column[i] / width % 32 * 32 + column[i] % width % 32));
+                    for (int i = 0; i < written; ++i) link.add(tile, int(column[i] / width % 32 * 32 + column[i] % width % 32));
                     if (!written) --link.room;
                 }
                 ground.shutUntil[size_t(r) * frame.cols + c].record(uint32_t(clock), want, made, lostContact && stage == Stage::Running,
                                                                     stage == Stage::Unloading ? refusalWait : 60);
                 const double volume = double(made) * frame.dx * frame.dx;
-                Lock lock(gate);
-                (made < 0 ? totals.cut : totals.fill) += std::abs(volume);
+                (made < 0 ? cut : fill) += std::abs(volume);
             }
-            if (job.changed) return;
-            ground.inspect(job.block, uint32_t(clock), answer);
-            answer.wrote = true;
-            look[job.block] = uint32_t(clock);
-            post(answer);
-            answer = {};
+            if (!job.changed) {
+                ground.inspect(job.block, uint32_t(clock), answer);
+                answer.wrote = true;
+                look[job.block] = uint32_t(clock);
+            }
+            {
+                Lock lock(gate);
+                totals.cut = cut;
+                totals.fill = fill;
+                if (job.changed) return;
+                inbox.push_back(std::move(answer));
+            }
+            // inspect() replaces the survey. Clear just the per-job response.
+            answer.asked = 0;
+            std::fill_n(answer.made, 64, 0.f);
             ++jobHead;
         }
     }
