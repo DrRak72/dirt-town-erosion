@@ -4,14 +4,14 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.7.7 passes the offline tests, but I haven't tested how it handles soil between two saves in a live game.
+Version 0.8.0 passes the offline tests on an RTX 3080 Ti, but I haven't run it in a live game, and that includes how it handles soil between two saves. I also haven't tried the DirectCompute solver on an AMD or Intel GPU.
 
 ## What you need
 
 - Dirt Town, Steam build `27535554` (game ID `8bc760ee0dcf`). The mod stays inactive on any other build.
 - [Dirt Town Mod Loader](https://github.com/veilednet/DirtTownModLoader/releases) 4.1.0 or later, which supports that build. I developed the mod on 4.0.6 with a patch for the build and haven't tested it on 4.1.
 - A CPU with AVX2.
-- Optional: an NVIDIA card, RTX 30 series or later, for the 25 cm solver. Without one you get the 1 m CPU solver.
+- Optional: a GPU for the 25 cm solver. It needs Direct3D 11 (feature level 11.0) and double precision. Without one you get the 1 m CPU solver. If you build with the CUDA toolkit, NVIDIA cards from the RTX 30 series or later use CUDA instead.
 
 ## Install
 
@@ -24,11 +24,11 @@ There's no prebuilt DLL here, so you have to build it first.
 
 ## Start and stop it
 
-Load a site and press **Control+F9**. Erosion starts off on every site, so you have to do this each time.
+Load a site and press **Control+F1**. Erosion starts off on every site, so you have to do this each time.
 
 The first time on a map, the mod rebuilds the map's original ground in the background. On Valley that takes about four minutes, and the game keeps its frame rate. It saves a copy in `mod_configs\rak_erosion` (about 14 MB for Valley), so later visits load it in under a second. Then it reads the water and estimates the currents, which can take another minute on large maps.
 
-Press **Control+F9** again to stop, then **stay on the site until the mod says it has finished**. It writes the largest changes first and waits for its co-op queue to drain. If you leave early, you lose whatever it hasn't written. The game saves the changes that did reach the ground. If you change your mind while it's settling, press the key again to resume.
+Press **Control+F1** again to stop, then **stay on the site until the mod says it has finished**. It writes the largest changes first and waits for its co-op queue to drain. If you leave early, you lose whatever it hasn't written. The game saves the changes that did reach the ground. If you change your mind while it's settling, press the key again to resume.
 
 The river drops while the soil settles, so the ground can refuse a change that was meant for a bank that's now dry. The mod tries those twice, 10 seconds apart, and then ends. Start erosion again to reuse the waiting soil.
 
@@ -124,9 +124,9 @@ To build it and run the tests:
 .\build.bat test
 ```
 
-If you have the CUDA toolkit, the build finds it through `CUDA_PATH`, targets `sm_86`, and links the static runtime. Set `EROSION_CPU=1` for a CPU-only build.
+The build compiles the DirectCompute shaders with `fxc` from the Windows SDK. If you have the CUDA toolkit, the build finds it through `CUDA_PATH`, adds the CUDA solver for `sm_86`, and links the static runtime. Set `EROSION_DIRECT_ONLY=1` to leave out CUDA, or `EROSION_CPU=1` to leave out both GPU solvers. It all ends up in the DLL, so players don't need a shader compiler or a CUDA installation.
 
-The CUDA tests need a compatible GPU and driver. They compare CPU and GPU flow, flood expansion, and recovery after a simulated failure. The other tests cover:
+The GPU tests need a compatible GPU and driver. They run each GPU solver in the build and compare it with the CPU, including flood expansion and recovery after a simulated failure. The other tests cover:
 
 - A dam break in four directions, flow along five bearings, momentum transport, and plume width at six angles.
 - Sediment conservation, grain sorting, settling rates, saturation and drainage, downhill transport, gravity in still water, protected wedges, and thin or mixed deposits.
@@ -136,15 +136,25 @@ The `eddies` test compares gusts, sand roughness, a narrow slot, a drowned drop,
 
 There's also a 512 by 512 column site that runs the mod and its threads for 20 simulated minutes as solo, guest, and host. Separate runs cover three minutes at speed 10,000, an obstructed outlet, soil staying separate between visits in all three modes, and the last co-op send. The co-op tests compare the players' terrain byte for byte.
 
+If your computer can run both GPU solvers, you can time them against each other:
+
+```powershell
+.\build.bat compare
+```
+
+This runs the same 512 by 512 channel through CUDA and DirectCompute for seven 2-second intervals and alternates which one goes first. The first interval is a warmup, and the result is the median of the other six. The time includes transfers, tile preparation, flow, stress, and turbulence, but not rendering or terrain writes. It fails if any bit of the two results differs. A match on one GPU doesn't guarantee the same rounding on other drivers. To use recordings of Valley instead of the channel, add one or two absolute paths. The file format is in `tests/compare.cpp`.
+
 To check it in the real game, add `self test = 1` to `mod_configs\rak_erosion.ini`. Erosion then starts 10 seconds into each solo site. When the original ground is ready, the mod logs how it compares with the live ground, digs a test patch, checks that the rebuild ignores the dig, and restores the patch. Remove the line when you're done.
 
 ## How it works
 
 This part is for anyone who wants to know where the numbers come from. You don't need it to play.
 
-There are two solvers. With `gpu = 1` (the default), CUDA computes flow and sediment transport at 25 cm, one flow cell per terrain column, and a CPU worker handles bed changes. The GPU runs up to eight substeps per batch on a low-priority stream so that rendering can run between batches.
+There are three solvers. With `gpu = 1` (the default), the mod tries CUDA first, then DirectCompute on the default Windows graphics adapter. Both compute flow and sediment transport at 25 cm, one flow cell per terrain column, and a CPU worker handles bed changes. The GPU runs up to eight substeps per batch and yields after long batches so that the game can render.
 
-With `gpu = 0`, the mod uses the 1 m CPU solver. Set it before you start erosion. The mod also uses that solver if CUDA can't start or the map is over the memory budget. If CUDA fails during a run, the CPU continues at 25 cm to keep the water and sediment. `modloader.log` says which solver is active. Changing resolution leaves the existing terrain alone, and that includes any patterns from earlier runs.
+The two GPU solvers share their equations in `src/flow.inl`, and they're written to round the same way. Both use explicit fused products and the same cube root for spillways, and both flush subnormal single-precision values to zero. The shader also corrects the rounding of division and square roots. DirectCompute needs double precision only for the sediment that leaves the map.
+
+With `gpu = 0`, the mod uses the 1 m CPU solver. Set it before you start erosion. The mod also uses that solver if neither GPU solver starts or the original map is over the host memory budget. If the GPU fails during a run, the CPU continues at 25 cm to keep the water and sediment. `modloader.log` says which solver is active. Changing resolution leaves the existing terrain alone, and that includes any patterns from earlier runs.
 
 ### Flow
 

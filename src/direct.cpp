@@ -1,0 +1,227 @@
+// The physics worker owns this device. It never touches the game's render context.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <d3d11.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <thread>
+#include "gpu.h"
+#include "flow_shaders.h"
+
+namespace erosion::cuda_flow {
+namespace {
+using Microsoft::WRL::ComPtr;
+
+// HLSL packs booleans in 32-bit slots in constant buffers.
+struct Constants {
+    int pitch, end;
+    float dx, dt, vdt, gdt, gdtn2, fastest, lim, band, pull, n2;
+    UINT nudge, hasLoad, last, groupsX;
+};
+static_assert(sizeof(Constants) == 64 && sizeof(Neighbors) == 28);
+
+struct TileBuffers {
+    ComPtr<ID3D11Buffer> flow, flags, links, staging;
+    ComPtr<ID3D11UnorderedAccessView> flowView, flagView;
+    ComPtr<ID3D11ShaderResourceView> linkView;
+    std::unique_ptr<float[]> data;
+    std::unique_ptr<Neighbors[]> adj;
+    std::unique_ptr<unsigned[]> wet;
+};
+
+struct Direct {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGIAdapter3> adapter;
+    ComPtr<ID3D11ComputeShader> start, momentum, friction, budget, flux, diagonal, update;
+    ComPtr<ID3D11Buffer> constants;
+    TileBuffers tiles;
+
+    HRESULT buffer(ComPtr<ID3D11Buffer>& out, UINT bytes, UINT bind, UINT stride = 0) {
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = bytes;
+        desc.BindFlags = bind;
+        if (stride) {
+            desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            desc.StructureByteStride = stride;
+        }
+        if (!bind) {
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        }
+        return device->CreateBuffer(&desc, nullptr, &out);
+    }
+
+    // A blocking map synchronizes just this device's queue. Read wet masks
+    // after each batch and the seven output fields only at the end of a tick.
+    HRESULT read(ID3D11Buffer* source, void* dest, UINT bytes) {
+        const D3D11_BOX box{0, 0, 0, bytes, 1, 1};
+        context->CopySubresourceRegion(tiles.staging.Get(), 0, 0, 0, 0, source, 0, &box);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT hr = context->Map(tiles.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr)) return hr;
+        std::memcpy(dest, mapped.pData, bytes);
+        context->Unmap(tiles.staging.Get(), 0);
+        return device->GetDeviceRemovedReason();
+    }
+};
+}  // namespace
+
+void directRelease(Pool& pool) {
+    delete static_cast<Direct*>(pool.direct);
+    pool.direct = nullptr;
+    pool.capacity = 0;
+    pool.data = nullptr;
+    pool.adj = nullptr;
+    pool.wet = nullptr;
+}
+
+static bool failed(Pool& pool, const char* operation, HRESULT hr) {
+    std::snprintf(pool.failure, sizeof pool.failure, "DirectCompute %.142s (0x%08lX)", operation, static_cast<unsigned long>(hr));
+    directRelease(pool);
+    return false;
+}
+
+#define DX_CHECK(call) do { const HRESULT hr = (call); if (FAILED(hr)) return failed(pool, #call, hr); } while (0)
+
+bool directOpen(Pool& pool) {
+    if (pool.direct) return true;
+    auto* d = new (std::nothrow) Direct;
+    if (!d) return failed(pool, "device allocation", E_OUTOFMEMORY);
+    pool.direct = d;
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    DX_CHECK(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
+                               &d->device, nullptr, &d->context));
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    DX_CHECK(d->device.As(&dxgi));
+    DX_CHECK(dxgi->GetAdapter(&adapter));
+    DX_CHECK(adapter->GetDesc(&desc));
+    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, pool.adapter, sizeof pool.adapter, nullptr, nullptr);
+    adapter.As(&d->adapter);  // Older DXGI versions lack the optional memory budget query.
+    D3D11_FEATURE_DATA_DOUBLES doubles{};
+    DX_CHECK(d->device->CheckFeatureSupport(D3D11_FEATURE_DOUBLES, &doubles, sizeof doubles));
+    if (!doubles.DoublePrecisionFloatShaderOps) return failed(pool, "requires double precision for exported sediment", E_NOTIMPL);
+    DX_CHECK(d->buffer(d->constants, sizeof(Constants), D3D11_BIND_CONSTANT_BUFFER));
+#define SHADER(name) DX_CHECK(d->device->CreateComputeShader(cs_##name, sizeof cs_##name, nullptr, &d->name))
+    SHADER(start);
+    SHADER(momentum);
+    SHADER(friction);
+    SHADER(budget);
+    SHADER(flux);
+    SHADER(diagonal);
+    SHADER(update);
+#undef SHADER
+    pool.failure[0] = 0;
+    return true;
+}
+
+bool directReserve(Pool& pool, int tiles) {
+    if (tiles <= pool.capacity) return true;
+    auto& d = *static_cast<Direct*>(pool.direct);
+    auto& b = d.tiles;
+    if (pool.capacity) {
+        d.context->ClearState();
+        b = {};
+        d.context->Flush();
+    }
+    // The single structured buffer has a limit of 2^27 elements. On an
+    // integrated GPU leave at least half the available budget for the game.
+    constexpr UINT row = 64 * sizeof(float);
+    constexpr UINT perTile = (fields + outputs) * row + sizeof(Neighbors) + 2 * sizeof(UINT);
+    int limit = (1 << D3D11_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP) / (fields * 64);
+    DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+    if (d.adapter && SUCCEEDED(d.adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)) && memory.Budget) {
+        const auto available = memory.Budget - std::min(memory.Budget, memory.CurrentUsage);
+        limit = std::min(limit, int(available / (2 * perTile)));
+    }
+    if (tiles > limit) return failed(pool, "active water exceeds memory budget", E_OUTOFMEMORY);
+    const UINT n = std::min(tiles + std::max(32, tiles / 4), limit);
+    DX_CHECK(d.buffer(b.flow, n * fields * row, D3D11_BIND_UNORDERED_ACCESS, sizeof(float)));
+    DX_CHECK(d.buffer(b.flags, n * 2 * sizeof(UINT), D3D11_BIND_UNORDERED_ACCESS, sizeof(UINT)));
+    DX_CHECK(d.buffer(b.links, n * sizeof(Neighbors), D3D11_BIND_SHADER_RESOURCE, sizeof(Neighbors)));
+    DX_CHECK(d.buffer(b.staging, n * outputs * row, 0));
+    DX_CHECK(d.device->CreateUnorderedAccessView(b.flow.Get(), nullptr, &b.flowView));
+    DX_CHECK(d.device->CreateUnorderedAccessView(b.flags.Get(), nullptr, &b.flagView));
+    DX_CHECK(d.device->CreateShaderResourceView(b.links.Get(), nullptr, &b.linkView));
+    b.data.reset(new (std::nothrow) float[n * inputs * 64]{});
+    b.adj.reset(new (std::nothrow) Neighbors[n]);
+    b.wet.reset(new (std::nothrow) unsigned[n * 2]);
+    if (!b.data || !b.adj || !b.wet) return failed(pool, "host memory allocation", E_OUTOFMEMORY);
+    pool.data = b.data.get();
+    pool.adj = b.adj.get();
+    pool.wet = b.wet.get();
+    pool.capacity = n;
+    ID3D11UnorderedAccessView* views[] = {b.flowView.Get(), b.flagView.Get()};
+    d.context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
+    d.context->CSSetShaderResources(0, 1, b.linkView.GetAddressOf());
+    d.context->CSSetConstantBuffers(0, 1, d.constants.GetAddressOf());
+    return true;
+}
+
+bool directRun(Pool& pool, Slice p, int resident, int steps) {
+    const auto begin = std::chrono::steady_clock::now();
+    auto& d = *static_cast<Direct*>(pool.direct);
+    auto& b = d.tiles;
+    auto* ctx = d.context.Get();
+    const UINT zeros[4]{};
+    ctx->ClearUnorderedAccessViewUint(b.flagView.Get(), zeros);
+    if (!resident) {
+        // This also clears the scratch fields of tiles that a flood may add later.
+        ctx->ClearUnorderedAccessViewUint(b.flowView.Get(), zeros);
+        const D3D11_BOX box{0, 0, 0, UINT(inputs * p.pitch * sizeof(float)), 1, 1};
+        ctx->UpdateSubresource(b.flow.Get(), 0, &box, pool.data, 0, 0);
+    } else if (resident * 64 < p.end) {
+        // Preserve every existing tile on the device while the front grows.
+        for (int k = 0; k < inputs; ++k) {
+            const int first = k * p.pitch + resident * 64;
+            const D3D11_BOX box{UINT(first * sizeof(float)), 0, 0, UINT((k * p.pitch + p.end) * sizeof(float)), 1, 1};
+            ctx->UpdateSubresource(b.flow.Get(), 0, &box, pool.data + first, 0, 0);
+        }
+    }
+    const UINT tiles = p.end / 64;
+    if (resident * 64 < p.end) {
+        const D3D11_BOX box{0, 0, 0, UINT(tiles * sizeof(Neighbors)), 1, 1};
+        ctx->UpdateSubresource(b.links.Get(), 0, &box, pool.adj, 0, 0);
+    }
+    const UINT groups = (p.end - 64 + 127) / 128;
+    Constants constants{p.pitch, p.end, p.dx, p.dt, p.vdt, p.gdt, p.gdtn2, p.fastest, p.lim, p.band, p.pull, p.n2,
+                        p.nudge, p.hasLoad, steps == 1, groups};
+    ctx->UpdateSubresource(d.constants.Get(), 0, nullptr, &constants, 0, 0);
+    auto dispatch = [&](const ComPtr<ID3D11ComputeShader>& shader) {
+        ctx->CSSetShader(shader.Get(), nullptr, 0);
+        ctx->Dispatch(groups, 1, 1);
+    };
+    if (!resident) dispatch(d.start);
+    for (int k = 0; k < steps; ++k) {
+        dispatch(d.momentum);
+        dispatch(d.friction);
+        dispatch(d.budget);
+        dispatch(d.flux);
+        if (p.hasLoad) dispatch(d.diagonal);
+        if (k && k + 1 == steps) {
+            constants.last = 1;
+            ctx->UpdateSubresource(d.constants.Get(), 0, nullptr, &constants, 0, 0);
+        }
+        dispatch(d.update);
+    }
+    DX_CHECK(d.read(b.flags.Get(), pool.wet, tiles * 2 * sizeof(UINT)));
+    if (pool.wet[0]) return failed(pool, "returned nonfinite flow", E_FAIL);
+    if (std::chrono::steady_clock::now() - begin > std::chrono::milliseconds(2))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return true;
+}
+
+bool directDownload(Pool& pool, int tiles) {
+    auto& d = *static_cast<Direct*>(pool.direct);
+    const UINT cells = (outputs - 1) * pool.capacity * 64 + tiles * 64;
+    DX_CHECK(d.read(d.tiles.flow.Get(), pool.data, cells * sizeof(float)));
+    return true;
+}
+#undef DX_CHECK
+}  // namespace erosion::cuda_flow

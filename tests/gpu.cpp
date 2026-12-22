@@ -1,4 +1,4 @@
-// Offline CUDA regression. No site or game libraries required.
+// Offline GPU regression. No site or game libraries required.
 #include "../src/gpu.h"
 #include <cstdio>
 #include <cstdlib>
@@ -43,7 +43,7 @@ void seed(World& w, bool flood) {
     w.prime();
 }
 
-void retry(Gpu& gpu) {
+void retry(Gpu& gpu, int backend) {
     World cpu(31, 29), device(31, 29);
     Params p = defaults();
     seed(cpu, false);
@@ -59,7 +59,7 @@ void retry(Gpu& gpu) {
     advance(device, p, true);
     for (int field : {H, Q, R, S, M, OUT_, OUT_REM, TE})
         CHECK(!std::memcmp(cpu.f[field], device.f[field], device.size() * sizeof(float)));
-    CHECK(gpu.open());
+    CHECK(gpu.open(backend));
 }
 
 void compare(Gpu& gpu, float dx, bool flood, bool nudge) {
@@ -91,24 +91,32 @@ void compare(Gpu& gpu, float dx, bool flood, bool nudge) {
             std::exit(1);
         }
     }
-    std::printf("CUDA %.2f m, %lld steps, %zu to %zu blocks, %.2f ms\n",
+    std::printf("%s %.2f m, %lld steps, %zu to %zu blocks, %.2f ms\n", gpu.backend() == 1 ? "CUDA" : "DirectCompute",
                 dx, device.steps, initial, device.use.size(), gpu.lastMs);
 }
 }  // namespace
 
-int main() {
+void exercise(int backend) {
     World empty(9, 7);
     Gpu gpu;
     CHECK(!gpu.advance(empty, defaults(), true));
     CHECK(empty.steps == 0 && empty.flowMs == 0 && *gpu.error());
-    if (!gpu.open()) {
-        std::printf("CUDA unavailable (%s)\n", gpu.error());
-        return 1;
+    if (!gpu.open(backend)) {
+        std::printf("GPU unavailable (%s)\n", gpu.error());
+        std::exit(1);
     }
+    CHECK(gpu.backend() == backend);
     CHECK(gpu.advance(empty, defaults(), true));
     CHECK(empty.steps == 0 && empty.use.empty());
     compare(gpu, .25f, true, false);
     compare(gpu, .5f, false, true);
-    retry(gpu);
+    retry(gpu, backend);
     compare(gpu, 1.f, false, false);
+}
+
+int main() {
+#ifdef RAK_EROSION_CUDA
+    exercise(1);
+#endif
+    exercise(2);
 }

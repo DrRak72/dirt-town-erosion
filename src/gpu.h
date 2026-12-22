@@ -1,4 +1,4 @@
-// One physics worker owns the CUDA stream and both copies of the active blocks.
+// One physics worker owns the GPU context and both copies of the active blocks.
 #pragma once
 
 namespace erosion::cuda_flow {
@@ -12,12 +12,14 @@ struct Slice {
     bool nudge, hasLoad;
 };
 struct Pool {
+    void* direct{};
+    char adapter[128]{};
     float *data{}, *device{};
     Neighbors *adj{}, *table{};
     unsigned *wet{}, *flags{};
     void *stream{}, *event{};
     int capacity{};
-    char failure[192] = "CUDA is closed";
+    char failure[192] = "GPU is closed";
 
     bool open();
     bool reserve(int tiles);
@@ -27,6 +29,11 @@ struct Pool {
     bool fail(const char* operation, int status = 0);
     bool wait();
 };
+bool directOpen(Pool&);
+bool directReserve(Pool&, int);
+bool directRun(Pool&, Slice, int, int);
+bool directDownload(Pool&, int);
+void directRelease(Pool&);
 }  // namespace erosion::cuda_flow
 
 #ifndef __CUDACC__
@@ -44,8 +51,21 @@ class Gpu {
     Gpu() = default;
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;
-    ~Gpu() { pool.release(); }
-    bool open() { return pool.open(); }
+    ~Gpu() {
+        if (pool.direct) directRelease(pool);
+#ifdef RAK_EROSION_CUDA
+        else pool.release();
+#endif
+    }
+    // 0 selects CUDA first and retries DirectCompute. Tests can require a specific device API.
+    bool open(int choice = 0) {
+#ifdef RAK_EROSION_CUDA
+        if (choice != 2 && pool.open()) return true;
+#endif
+        return choice != 1 && (pool.direct || directOpen(pool));
+    }
+    int backend() const { return pool.direct ? 2 : pool.stream ? 1 : 0; }
+    const char* adapter() const { return pool.adapter; }
     bool advance(World&, const Params&, bool nudge);
     const char* error() const { return pool.failure; }
     double lastMs{};
@@ -114,7 +134,12 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
     for (int k = 0; k < n;) {
         const int tiles = int(w.use.size()) + 1;
         if (tiles > pool.capacity) {
-            if (!pool.reserve(tiles)) return false;
+            if (pool.direct) {
+                if (!directReserve(pool, tiles)) return false;
+            }
+#ifdef RAK_EROSION_CUDA
+            else if (!pool.reserve(tiles)) return false;
+#endif
             // A flood outgrew the buffer. All flow changes still live on
             // the device, so restart from the original state with more room.
             k = resident = 0;
@@ -124,7 +149,12 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
                                      gravity * dt * p.n2, .45f * p.dx / dt, std::min(p.share, .7f) * p.dx / dt,
                                      p.band, dt / p.pull, p.n2, nudge, w.hasLoad};
         const int count = std::min(8, n - k);
-        if (!pool.run(slice, resident, count)) return false;
+        if (pool.direct) {
+            if (!directRun(pool, slice, resident, count)) return false;
+        }
+#ifdef RAK_EROSION_CUDA
+        else if (!pool.run(slice, resident, count)) return false;
+#endif
         resident = tiles;
         k += count;
         if (k < n) expand(w, [&](int b) {
@@ -132,7 +162,12 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
             return pool.wet[mask] || pool.wet[mask + 1];
         });
     }
-    if (!pool.download(resident)) return false;
+    if (pool.direct) {
+        if (!directDownload(pool, resident)) return false;
+    }
+#ifdef RAK_EROSION_CUDA
+    else if (!pool.download(resident)) return false;
+#endif
     unpack(w);
     w.dt = dt;
     w.steps += n;
@@ -141,7 +176,7 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
 }
 
 inline bool Gpu::advance(World& w, const Params& p, bool nudge) {
-    if (!pool.stream) return false;
+    if (!backend()) return false;
     const auto start = std::chrono::steady_clock::now();
     refresh(w, nudge);
     layer(w, p);

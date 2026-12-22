@@ -8,7 +8,7 @@
 #include "recycle.h"
 #include "soilfile.h"
 #include "transfer.h"
-#ifdef RAK_EROSION_CUDA
+#ifdef RAK_EROSION_GPU
 #include "gpu.h"
 #endif
 #include <deque>
@@ -70,7 +70,7 @@ class Session {
     std::atomic<bool> riversDone{}, riversCached{};
     std::atomic<float> speed{20};
     std::atomic<bool> recycle{true};  // Return the soil that leaves the map to the springs.
-    std::atomic<int> backend{};  // 0 CPU, 1 CUDA, -1 retry at 1 m, -2 CPU after device failure.
+    std::atomic<int> backend{};  // 0 CPU, 1 CUDA, 2 DirectCompute, -1 retry at 1 m, -2 CPU after device failure.
     std::atomic<double> gpuMs{};
     std::string deviceError;  // Read only after the worker publishes a negative backend.
     Link link;                 // Simulation thread only. The caller reads the game's queues into it.
@@ -761,7 +761,7 @@ class Session {
         }, this, 0, nullptr);
         if (finder) SetThreadPriority(finder, THREAD_PRIORITY_LOWEST);
 
-#ifdef RAK_EROSION_CUDA
+#ifdef RAK_EROSION_GPU
         Gpu gpu;
         if (ground.native) {
             if (!gpu.open()) {
@@ -769,7 +769,7 @@ class Session {
                 backend = -1;
                 return;
             }
-            backend = 1;
+            backend = gpu.backend();
         }
 #endif
         World w(frame.rows, frame.cols);
@@ -794,13 +794,13 @@ class Session {
         int crowded = 0;     // Rises while the co-op link can't keep up with the water.
         bool rough = false;  // Increase the threshold for scheduling a block from 2 to 10 cm.
         const auto simulate = [&] {
-#ifdef RAK_EROSION_CUDA
-            if (backend == 1) {
+#ifdef RAK_EROSION_GPU
+            if (backend > 0) {
                 if (gpu.advance(w, p, true)) {
                     gpuMs = gpu.lastMs;
                     return;
                 }
-                // Keep the sediment inventory and pending writes if CUDA fails midstream.
+                // Keep the sediment inventory and pending writes if the GPU fails midstream.
                 deviceError = gpu.error();
                 backend = -2;
             }

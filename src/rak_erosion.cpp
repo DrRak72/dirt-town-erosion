@@ -80,7 +80,7 @@ void start(uintptr_t site, int player, bool retry = false) {
              recipe.ponds.size(), recipe.openEdge ? "open" : "closed", player);
     try {
         bool native = false;
-#ifdef RAK_EROSION_CUDA
+#ifdef RAK_EROSION_GPU
         native = !retry && prefs::flag(api, modId, "gpu", true);
 #else
         (void)retry;
@@ -156,7 +156,8 @@ void report() {
             api->Log(modId, "Original ground ready. %d blocks in %.0f ms.", s.rebuilt.load(), s.rebuildMs);
         if (stage == Stage::Scanning && !s.link.limited && prefs::flag(api, modId, "self test", false)) selfTest();
         if (stage == Stage::Running)
-            say(s.backend == 1 ? "Erosion is running on CUDA at 25 cm." : "Erosion is running on the CPU.");
+            say(s.backend == 1 ? "Erosion is running on CUDA at 25 cm."
+                : s.backend == 2 ? "Erosion is running on DirectCompute at 25 cm." : "Erosion is running on the CPU.");
         nextProgress = stage == Stage::Settling ? now + 5000 : 0;
     }
     if (stage == Stage::Settling && now >= nextProgress) {
@@ -196,9 +197,9 @@ void report() {
                  t.cut, t.fill, t.water, t.left + t.returned, t.returned, t.held, t.pending, t.flowMs, t.active, t.late,
                  s.riversCached ? "saved, " : s.riversDone ? "found, " : "searching, ", s.riverMinutes.load(),
                  s.tickMs / std::max(1, s.ticks), s.worst);
-    if (s.backend == -2) api->Log(modId, "CUDA stopped. %s", s.deviceError.c_str());
+    if (s.backend == -2) api->Log(modId, "GPU stopped. %s", s.deviceError.c_str());
     if (s.live().native)
-        api->Log(modId, "25 cm solver %s. Last GPU flow %.1f ms.", s.backend == 1 ? "CUDA" : "CPU", s.gpuMs.load());
+        api->Log(modId, "25 cm solver %s. Last GPU flow %.1f ms.", s.backend == 1 ? "CUDA" : s.backend == 2 ? "DirectCompute" : "CPU", s.gpuMs.load());
     if (auto& l = s.link; l.limited) {
         api->Log(modId, "Co-op: sent %.0f columns a second. Longest queue %d blocks. The game dropped %lld blocks so far.",
                  l.sent / std::max(1., s.ticks * s.stepMs / 1000), l.longest, l.lost);
@@ -267,10 +268,10 @@ void tick(uintptr_t site) {
     const auto now = GetTickCount64();
     if (now >= nextRead) readSettings(), nextRead = now + 500;
     if (session->backend == -1) {
-        api->Log(modId, "CUDA unavailable. %s", session->deviceError.c_str());
-        stop("CUDA unavailable");
+        api->Log(modId, "GPU unavailable. %s", session->deviceError.c_str());
+        stop("GPU unavailable");
         start(site, player, true);
-        if (session) say("CUDA unavailable. Erosion will use the CPU at 1 m.");
+        if (session) say("GPU unavailable. Erosion will use the CPU at 1 m.");
         return;
     }
     if (!session->step(stepSeconds)) {

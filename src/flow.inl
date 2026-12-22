@@ -1,0 +1,216 @@
+// Both device compilers use these passes. Keep the order of operations and explicit fused products.
+FLOW Neighbors neighbors(VIEW int i) {
+    const Neighbors b = TILES[i >> 6];
+    int n = i & 63, x = n & 7, y = n >> 3;
+    int l = x ? i - 1 : b.left + n + 7, r = x != 7 ? i + 1 : b.right + n - 7;
+    int a = y ? i - 8 : b.up + n + 56, d = y != 7 ? i + 8 : b.down + n - 56;
+    int ne = x != 7 ? a + 1 : (y ? r - 8 : b.northeast + 56);
+    int sw = x ? d - 1 : (y != 7 ? l + 8 : b.southwest + 7);
+    int se = x != 7 ? d + 1 : (y != 7 ? r + 8 : b.southeast);
+    Neighbors result = {l, r, a, d, ne, sw, se};
+    return result;
+}
+FLOW float upstream(float a, float b, float za, float zb, float v) {
+    const float crest = fmaxf(za, zb);
+    return fmaxf(0.f, v < 0 ? b - (crest - zb) : a - (crest - za));
+}
+FLOW float icb(float x) {
+    const int bits = __float2int_rn(__int2float_rn(__float_as_int(x)) * (1.f / 3));
+    float y = __int_as_float(0x54a2fa8c - bits);
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+    for (int k = 0; k < 2; k++) y = (y * (1.f / 3)) * __fmaf_rn(-x, (y * y) * y, 4.f);
+    return y;
+}
+// Both compilers must use the same cube root at a spillway. The input is positive.
+FLOW float outletRoot(float x) {
+    float y = icb(x);
+    y = divide(1.f, y);
+    for (int k = 0; k < 2; ++k)
+        y = (2.f * y + divide(x, y * y)) * (1.f / 3);
+    return y;
+}
+FLOW float limited(float a, float bound) {
+    return fminf(bound, fmaxf(-bound, a));
+}
+FLOW float velocity(VIEW int i, int j, int q) {
+    const float d = upstream(v(H, i), v(H, j), v(Z, i), v(Z, j), v(q, i));
+    return d >= .002f ? limited(divide(v(q, i), d), PARAM.fastest) : 0;
+}
+KERNEL(start) {
+    INDEX;
+    if (i >= PARAM.end) return;
+    Neighbors n = neighbors(ARG i);
+    v(VX, i) = velocity(ARG i, n.right, Q);
+    v(VZ, i) = velocity(ARG i, n.down, R);
+    const float full = v(H, i) + v(LIFT, i);
+    v(C, i) = full > 1e-5f ? divide(v(S, i) * v(SPEED, i), full) : 0;
+    v(CM, i) = full > 1e-5f ? divide(v(M, i), full) : 0;
+}
+FLOW float advect(VIEW int i, int back, int ahead, int lo, int hi, int corner, int farCell, int q, int transverse, int u, int forceSlot) {
+    const float here = v(u, i), flux = v(q, i);
+    const float from = fmaxf(0.f, v(q, back) + flux), to = -fminf(0.f, flux + v(q, ahead));
+    const float sideA = v(transverse, lo) + v(transverse, corner), sideB = v(transverse, i) + v(transverse, ahead), own = v(STIR, i) + v(STIR, ahead);
+    const float tradeA = fmaxf(0.f, __fmaf_rn(-.5f, fabsf(sideA), fminf(own, v(STIR, lo) + v(STIR, corner))));
+    const float tradeB = fmaxf(0.f, __fmaf_rn(-.5f, fabsf(sideB), fminf(own, v(STIR, hi) + v(STIR, farCell))));
+    const float up = fmaxf(0.f, sideA) + tradeA, down = tradeB - fminf(0.f, sideB);
+    const float incoming = (from + to) + (up + down);
+    const float along = __fmaf_rn(from, v(u, back), to * v(u, ahead));
+    const float atransverse = __fmaf_rn(up, v(u, lo), down * v(u, hi));
+    const float net = __fmaf_rn(-incoming, here, along + atransverse);
+    const float a = v(H, i), b = v(H, ahead), za = v(Z, i), zb = v(Z, ahead);
+    const float depth = fmaxf(fmaxf(.004f, incoming * PARAM.vdt), a + b);
+    const float speed = __fmaf_rn(divide(PARAM.vdt, depth), net, here);
+    const float head = (a - b) + (za - zb), drop = fmaxf(-(b + v(LIFT, ahead)), fminf(a + v(LIFT, i), head));
+    const float next = __fmaf_rn(PARAM.gdt, drop + v(forceSlot, i), speed);
+    return upstream(a, b, za, zb, next) >= .002f ? limited(next, PARAM.fastest) : 0;
+}
+KERNEL(momentum) {
+    INDEX;
+    if (i >= PARAM.end) return;
+    Neighbors n = neighbors(ARG i);
+    if (v(H, i) + v(H, n.right) + v(H, n.down) == 0) {
+        v(PX, i) = v(PZ, i) = 0;
+        return;
+    }
+    v(PX, i) = advect(ARG i, n.left, n.right, n.up, n.down, n.northeast, n.southeast, Q, R, VX, PUSHX);
+    v(PZ, i) = advect(ARG i, n.up, n.down, n.left, n.right, n.southwest, n.southeast, R, Q, VZ, PUSHZ);
+}
+FLOW void slow(VIEW int i, int ahead, int side, int diagonal, int pred, int transverse, int u, int q, int resist) {
+    const float speed = v(pred, i);
+    if (speed == 0) {
+        v(u, i) = v(q, i) = 0;
+        return;
+    }
+    const float trans = .25f * ((v(transverse, i) + v(transverse, ahead)) + (v(transverse, side) + v(transverse, diagonal)));
+    const float norm = sqrtf(__fmaf_rn(speed, speed, trans * trans));
+    const float a = v(H, i), b = v(H, ahead), za = v(Z, i), zb = v(Z, ahead);
+    const float face = fmaxf(a - fmaxf(zb - za, 0.f), b - fmaxf(za - zb, 0.f));
+    const float depth = fmaxf(.002f, fminf(face, .5f * (a + b)));
+    const float y = icb(depth), y2 = y * y, y4 = y2 * y2;
+    const float rough = __fmaf_rn(PARAM.gdtn2, v(resist, i), PARAM.gdtn2);
+    const float factor = __fmaf_rn(4.f * (rough * y4), norm, 1.f);
+    const float speed2 = divide(speed + speed, 1 + sqrtf(factor));
+    v(u, i) = speed2;
+    v(q, i) = speed2 * upstream(a, b, za, zb, speed);
+}
+KERNEL(friction) {
+    INDEX;
+    if (i >= PARAM.end) return;
+    const Neighbors n = neighbors(ARG i);
+    slow(ARG i, n.right, n.up, n.northeast, PX, PZ, VX, Q, DRAGX);
+    slow(ARG i, n.down, n.left, n.southwest, PZ, PX, VZ, R, DRAGZ);
+}
+KERNEL(budget) {
+    INDEX;
+    if (i >= PARAM.end) return;
+    const Neighbors n = neighbors(ARG i);
+    const float outgoing = (fmaxf(0.f, v(Q, i)) - fminf(0.f, v(Q, n.left))) + (fmaxf(0.f, v(R, i)) - fminf(0.f, v(R, n.up)));
+    v(KEEP, i) = fminf(1.f, divide(PARAM.lim * v(H, i), fmaxf(1e-9f, outgoing)));
+    // Where sand outruns the water, thin it so that a cell keeps a fifth of it for the drift sideways.
+    v(C, i) *= fminf(1.f, divide(.79f * v(S, i), fmaxf(1e-12f, PARAM.vdt * outgoing * v(KEEP, i) * v(C, i))));
+}
+FLOW void faceFlux(VIEW int i, int j, int q, int u, int sand, int mud, float roll) {
+    int donor = v(q, i) < 0 ? j : i;
+    float f = v(q, i) * v(KEEP, donor);
+    v(q, i) = f;
+    v(u, i) *= v(KEEP, donor);
+    v(sand, i) = __fmaf_rn(f, v(C, donor), roll * v(S, roll < 0 ? j : i));
+    v(mud, i) = f * v(CM, donor);
+}
+KERNEL(flux) {
+    INDEX;
+    if (i >= PARAM.end) return;
+    const Neighbors n = neighbors(ARG i);
+    const bool moving = v(Q, i) != 0 || v(R, i) != 0;
+    faceFlux(ARG i, n.right, Q, VX, SQ, MQ, moving ? v(ROLLX, i) : 0.f);
+    faceFlux(ARG i, n.down, R, VZ, SR, MR, moving ? v(ROLLZ, i) : 0.f);
+}
+FLOW float through(float a, float b) {
+    return a > 0 ? fmaxf(0.f, fminf(a, b)) : fminf(0.f, fmaxf(a, b));
+}
+FLOW void turn(VIEW Neighbors n, int i, int a, int fx, int fz, int mix, float x, float z, float sharedFlow,
+                                     float quarter, float factor) {
+    const float diag = fminf(sharedFlow, fmaxf(0.f, __fmaf_rn(-factor, v(mix, i), quarter)));
+    if (diag == 0) return;
+    const float dx = diag * (v(a, z < 0 ? n.down : n.up) - v(a, i));
+    const float dz = diag * (v(a, x < 0 ? n.right : n.left) - v(a, i));
+    // Each correction belongs to its upstream donor, so no two threads
+    // update the same face. Positive and negative flow are exclusive.
+    if (x < 0)
+        v(fx, n.left) -= dx;
+    else
+        v(fx, i) += dx;
+    if (z < 0)
+        v(fz, n.up) -= dz;
+    else
+        v(fz, i) += dz;
+}
+KERNEL(diagonal) {
+    INDEX;
+    if (i >= PARAM.end) return;
+    Neighbors n = neighbors(ARG i);
+    const float x = through(v(Q, n.left), v(Q, i)), z = through(v(R, n.up), v(R, i));
+    const float a = fabsf(x), b = fabsf(z), sharedFlow = .5f * fminf(a, b);
+    if (sharedFlow == 0) return;
+    const float quarter = .25f * (a + b), norm = __fmaf_rn(a, a, b * b), factor = divide(norm, fmaxf(1e-12f, 2.f * (a * b)));
+    turn(ARG n, i, C, SQ, SR, MIXS, x, z, sharedFlow, quarter, factor);
+    turn(ARG n, i, CM, MQ, MR, MIX, x, z, sharedFlow, quarter, factor);
+}
+KERNEL(update) {
+    INDEX;
+    if (i >= PARAM.end) return;
+    Neighbors n = neighbors(ARG i);
+    const float dv = (__fmaf_rn(PARAM.dx, v(SRC, i), v(Q, n.left)) + v(R, n.up)) - (v(Q, i) + v(R, i));
+    const float ds = (v(SQ, n.left) + v(SR, n.up)) - (v(SQ, i) + v(SR, i));
+    const float dm = (v(MQ, n.left) + v(MR, n.up)) - (v(MQ, i) + v(MR, i));
+    float h = __fmaf_rn(PARAM.vdt, dv, v(H, i)), sand = fmaxf(0.f, __fmaf_rn(PARAM.vdt, ds, v(S, i))),
+          mud = fmaxf(0.f, __fmaf_rn(PARAM.vdt, dm, v(M, i)));
+    const float lift = v(LIFT, i), error = (v(TARGET, i) - lift) - h;
+    if (PARAM.nudge && fabsf(error) > PARAM.band) h += error * PARAM.pull;
+    h = fmaxf(0.f, h);
+    const float e = v(EDGE, i), lv = v(LEVEL, i);
+    if (e > 0 || lv > -1e8f) {
+        const float full = h + lift;
+        float lose = 0;
+        if (e > 0 && full > .002f) lose = fminf(divide(full * outletRoot(full * full) * sqrtf(divide(e, PARAM.n2)) * PARAM.dt, PARAM.dx), .25f * h);
+        if (lv > -1e8f) {
+            const float want = fmaxf(0.f, lv - v(Z, i));
+            if (want < h)
+                lose = fmaxf(lose, h - want);
+            else
+                h = want;
+        }
+        if (lose > 0 && full > 0) {
+            const float ratio = fminf(1.f, divide(lose, full)), a = ratio * sand * (lv > -1e8f ? 1.f : v(SPEED, i)), b = ratio * mud;
+            sand -= a;
+            mud -= b;
+            h -= fminf(lose, h);
+            double sum = (double(v(EXPORT_MASS, i)) + v(REM, i)) + (double(a) + b);
+            v(EXPORT_MASS, i) = float(sum);
+            v(REM, i) = float(sum - double(v(EXPORT_MASS, i)));
+        }
+    }
+    v(H, i) = h;
+    v(S, i) = sand;
+    v(M, i) = mud;
+    const float full = h + lift;
+    v(C, i) = full > 1e-5f ? divide(sand * v(SPEED, i), full) : 0;
+    v(CM, i) = full > 1e-5f ? divide(mud, full) : 0;
+
+#ifdef __CUDACC__
+    // Each active tile occupies exactly two whole warps. Send only their
+    // bit masks to the worker until all substeps are ready to publish.
+    if (flags) {
+        const unsigned mask = __ballot_sync(0xffffffffu, h >= .002f);
+        if ((i & 31) == 0) flags[i >> 5] = mask;
+        if (!isfinite(h + sand + mud + v(Q, i) + v(R, i) + v(EXPORT_MASS, i) + v(REM, i))) atomicExch(flags, 1u);
+    }
+#else
+    if (last) {
+        if (h >= .002f) InterlockedOr(flags[i >> 5], 1u << (i & 31));
+        if (!isfinite(h + sand + mud + v(Q, i) + v(R, i) + v(EXPORT_MASS, i) + v(REM, i))) InterlockedOr(flags[0], 1u);
+    }
+#endif
+}
