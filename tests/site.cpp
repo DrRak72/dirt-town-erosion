@@ -240,17 +240,29 @@ void begin() {
 }
 Result run(Water& water, int seconds) {
     Result out;
+    // Parallel sites on a small runner can advance the fake clock faster than the worker runs.
+    // Leave room for two bed updates without triggering the game's 10-second skip threshold.
+    const auto start = session->report().simulated;
+    const auto pace = [&](int elapsed) {
+        const auto deadline = GetTickCount64() + 10000;
+        while (session->report().simulated + 2 * defaults().tick < start + elapsed) {
+            CHECK(session->stage == Stage::Running && GetTickCount64() < deadline);
+            Sleep(1);
+        }
+    };
     for (int s = 0; s < seconds; ++s) {
         const int before = writes;
         for (int i = 0; i < 60; ++i) turn();
         out.worst = std::max(out.worst, writes - before);
         if (s % 2) water.step();
         Sleep(4);
+        pace(s + 1);
     }
     // Let the physics catch up and the last answers come back.
     for (int i = 0; i < 1200; ++i) {
         turn();
         if (i % 12 == 0) Sleep(2);
+        if (i % 60 == 59) pace(seconds + (i + 1) / 60);
     }
     out.t = session->report();
     CHECK(out.t.late == 0);
