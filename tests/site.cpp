@@ -31,8 +31,9 @@ std::atomic<int> holding{}, rebuilds{}, together{};
 int writes{}, player{}, session_{}, lockedWrites{};
 uintptr_t freed{};
 std::wstring saves;
-bool key{};
-std::map<std::string, std::string> values;
+bool key{}, slowBlocks{};
+int shown[4]{}, stoppingCards{};
+std::map<std::string, std::string> values{{"gpu", "0"}};  // These fixtures model the CPU grid.
 std::vector<std::string> logs;
 coop::Net net;
 bool online{}, refusing{};  // The game refuses every change while `refusing` is set.
@@ -141,21 +142,35 @@ struct Water {
     }
 };
 
+void testLog(const char*, const char* f, ...) {
+    char line[512];
+    va_list v;
+    va_start(v, f);
+    std::vsnprintf(line, sizeof line, f, v);
+    va_end(v);
+    logs.push_back(line);
+}
+
 void connectApi(MLApi& a) {
     a = {};
     a.game = reinterpret_cast<uint8_t*>(&a);
     a.version = 5;
     a.engine = 1;
     a.game_id = "8bc760ee0dcf";
-    a.Log = [](const char*, const char* f, ...) {
-        char line[512];
-        va_list v;
-        va_start(v, f);
-        std::vsnprintf(line, sizeof line, f, v);
-        va_end(v);
-        logs.push_back(line);
-    };
+    a.Log = testLog;
     a.Toast = [](const char*) {};
+    a.Card = [](const MLCard* c) {
+        CHECK(c && c->title && c->state);
+        CHECK(std::strlen(c->state) < 112 && (!c->hint || std::strlen(c->hint) < 96));
+        CHECK(!std::strstr(c->state, "101%"));
+        if (c->state[0] < '1' || c->state[0] > '3') {
+            CHECK(session && (session->unloading() || session->stage == Stage::Unloading || session->stage == Stage::Done));
+            CHECK(c->hint && std::strstr(c->hint, "Stay on this site"));
+            ++stoppingCards;
+            return;
+        }
+        ++shown[c->state[0] - '0'];
+    };
     a.KeyPressed = [](const char*, const char*) { return int(std::exchange(key, false)); };
     a.Session = [](int* p) { return *p = player, session_; };
     a.Setting = [](const char*, const char* k, char* out, int n) { return std::snprintf(out, n, "%s", values[k].c_str()); };
@@ -177,6 +192,7 @@ void connectApi(MLApi& a) {
     engine.rebuild = [](uintptr_t s, int bx, int bz, Cell* out, void*, void*, void*) {
         if (s != site || holding < 1) std::abort();
         ++rebuilds;
+        if (slowBlocks) Sleep(4);
         for (int was = together; holding > was && !together.compare_exchange_weak(was, holding);) {}
         // Take a little time, as the game does, so that builders overlap.
         LARGE_INTEGER f, a, b;
@@ -309,6 +325,7 @@ constexpr int mostPerSecond = 11 * 222;  // A second of 60 steps touches up to 1
 // Switch erosion off and tick until the soil in the water is written and the session ends. `worst` gets the most
 // columns written in one second.
 Totals unload(int& worst) {
+    const int beforeStop = stoppingCards;
     key = true;
     turn();
     CHECK(!on && session && session->unloading());
@@ -321,6 +338,7 @@ Totals unload(int& worst) {
         CHECK(s < 3600);
         unloadSeconds = s + 1;
     }
+    CHECK(stoppingCards > beforeStop);
     return ended;
 }
 // After an unload, every cubic meter cut is in a deposit or off the map.
@@ -557,6 +575,13 @@ void inspectQueue(const char* when) {
 void solo(Water& water, const std::vector<Cell>& first) {
     begin();
     CHECK(rebuilds >= blocksAcross * blocksAcross);
+    CHECK(shown[1] && shown[2]);
+    // Exercise the warmup card even when a short run fits between two ticks.
+    progress(*session, Stage::Settling);
+    CHECK(shown[3]);
+    const int cards = shown[1] + shown[2] + shown[3];
+    turn();
+    CHECK(cards == shown[1] + shown[2] + shown[3]);
     if (std::thread::hardware_concurrency() >= 8) CHECK(together > 1);
     packed();
     const auto played = run(water, 1200);
@@ -865,6 +890,9 @@ void refusals(Water& water) {
 }
 
 int main(int count, char** words) {
+    CHECK(budgetFor(0, 0) == 35 && budgetFor(0, 1000. / 30) == 35);
+    CHECK(budgetFor(0, 80) == 20 && budgetFor(0, 12) == 50);
+    CHECK(budgetFor(100, 55) == 100 && budgetFor(35, 44) == 35);
     if (count < 2) {
         // Run the sites in parallel and print their output in order.
         std::vector<FILE*> runs;
@@ -880,7 +908,8 @@ int main(int count, char** words) {
         return !good;
     }
     const std::string mode = words[1];
-    if (mode == "packet") std::puts("co-op final send");
+    if (mode == "startup") std::puts("Ground reconstruction and cache checks");
+    else if (mode == "packet") std::puts("co-op final send");
     else std::printf("%s, %d minutes\n", mode.c_str(), mode == "fastest" || mode == "refused" ? 3 : mode == "edge" || mode == "recycle" ? 5 : 20);
     static MLApi a;
     connectApi(a);
@@ -898,7 +927,36 @@ int main(int count, char** words) {
     water->start();
     Tick(site);
     CHECK(!on && !session && !writes);
-    if (mode == "solo") solo(*water, first);
+    if (mode == "startup") {
+        // Model a costly recipe and validate both cold and cached starts.
+        slowBlocks = true;
+        clearSaves();
+        for (const char* builders : {"0", "1", "0"}) {
+            values["builders"] = builders;
+            const bool warm = rebuilds != 0;
+            const int prior = rebuilds;
+            together = 0;
+            key = true;
+            turn();
+            CHECK(session);
+            for (int i = 0; session->stage == Stage::Rebuilding; ++i) {
+                CHECK(i < 10000);
+                Sleep(1);
+                turn();
+                CHECK(session);
+            }
+            CHECK(session->fromCopy == warm);
+            CHECK(rebuilds - prior == (warm ? 16 : blocksAcross * blocksAcross));
+            CHECK(!holding && !writes);
+            std::printf("%s, requested %s, concurrent %d, %.1f ms\n",
+                        warm ? "warm" : "cold", builders, together.load(), session->rebuildMs);
+            if (warm && builders[0] == '1') CHECK(together == 1);
+            detach();
+            ready = true;
+            on = false;
+        }
+    }
+    else if (mode == "solo") solo(*water, first);
     else if (mode == "packet") receding(), bend(), lastPacket();
     else if (mode == "guest") guest(*water);
     else if (mode == "fastest") fastest(*water, first);

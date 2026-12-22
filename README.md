@@ -26,7 +26,11 @@ There's no prebuilt DLL here, so you have to build it first.
 
 Load a site and press **Control+F1**. Erosion starts off on every site, so you have to do this each time.
 
-The first time on a map, the mod rebuilds the map's original ground in the background. On Valley that takes about four minutes, and the game keeps its frame rate. It saves a copy in `mod_configs\rak_erosion` (about 14 MB for Valley), so later visits load it in under a second. Then it reads the water and estimates the currents, which can take another minute on large maps.
+A bottom-centre HUD card shows progress while the mod checks the map, prepares the ground, surveys water and estimates currents. Percentages refer to the displayed operation. A large site can take several minutes to prepare. Erosion starts when the card clears and the running notification appears. When you switch erosion off, the card stays visible through the last simulation step, soil settlement and any final co-op sends. It shows pending volume and an approximate column count during settlement. Stay on the site until the completion message appears.
+
+The first visit caches original heights in `mod_configs\rak_erosion`. Later visits check 16 sample blocks in parallel and reuse a matching cache. Existing GROUND01 files still work. In Mod Settings, `builders = 0` automatically chooses up to eight background readers. Use 1 to 8 to limit concurrent work if initialization competes with the game. This setting takes effect the next time erosion starts. It has no effect on frame rate during active erosion.
+
+For an offline check, run `build\site.exe startup` after building the tests. This uses a simulated map with artificial per-block delay to compare cold and cached starts and exercise immediate teardown. These timings do not estimate loading time on a real site.
 
 Press **Control+F1** again to stop, then **stay on the site until the mod says it has finished**. It writes the largest changes first and waits for its co-op queue to drain. If you leave early, you lose whatever it hasn't written. The game saves the changes that did reach the ground. If you change your mind while it's settling, press the key again to resume.
 
@@ -151,6 +155,18 @@ To check it in the real game, add `self test = 1` to `mod_configs\rak_erosion.in
 This part is for anyone who wants to know where the numbers come from. You don't need it to play.
 
 There are three solvers. With `gpu = 1` (the default), the mod tries CUDA first, then DirectCompute on the default Windows graphics adapter. Both compute flow and sediment transport at 25 cm, one flow cell per terrain column, and a CPU worker handles bed changes. The GPU runs up to eight substeps per batch and yields after long batches so that the game can render.
+
+### DirectCompute pacing and profiling
+
+The local Radeon build keeps all 25 cm substeps and checks the flood front at the same intervals as before. It divides long batches into smaller submissions to leave time for rendering. The `gpu budget` setting takes effect on the next physics advance. With the default of 0, the mod aims for 30 FPS by adjusting the budget between 20% and 50% using recent frame times. If frame callbacks are unavailable it uses 35%. Values from 10 to 100 select a fixed target percentage during flow computation. Values from 1 to 9 round up to 10. Set 100 for unrestricted submissions. This is a soft target. Other work, driver scheduling and the cost of a single step can limit frame rate.
+
+Pacing can lengthen current estimation and slow erosion relative to the game. The worker keeps all scheduled DirectCompute updates while running, even if it falls behind. Each advance uses the latest available game survey, so changing the schedule can affect the terrain over time. Turning off erosion interrupts pacing waits and lets the current advance finish before the remaining soil is placed.
+
+The log reports GPU timestamp coverage, setup, compute and longest compute burst for the last completed advance. Only valid query samples contribute to GPU timings. Wall timings include CPU preparation, packing, submission and waits, intentional pauses, download, stress and turbulence. GPU durations overlap wall times. Timing queries are optional and the pacing controller uses wall time when unavailable.
+
+For a reproducible synthetic load, build `tests/valley.cpp` with the same flags and DirectCompute object as `tests/gpu.cpp`. Run `valley.exe reference.bin 100 3` and `valley.exe paced.bin 35 3` and compare the files byte for byte. Each run writes about 284 MB. The large case matches the 14,872 active blocks observed on Valley and uses generated terrain. Two smaller cases check flood expansion and buffer reuse. The files include timestep, cumulative step count and 24 water, sediment and turbulence fields after each advance. No saves or game assets are required.
+
+### Solver details
 
 The two GPU solvers share their equations in `src/flow.inl`, and they're written to round the same way. Both use explicit fused products and the same cube root for spillways, and both flush subnormal single-precision values to zero. The shader also corrects the rounding of division and square roots. DirectCompute needs double precision only for the sediment that leaves the map.
 

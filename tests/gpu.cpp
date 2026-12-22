@@ -114,9 +114,11 @@ void exercise(int backend) {
     compare(gpu, 1.f, false, false);
 }
 
+#ifndef RAK_BENCHMARK
 int main() {
 #ifdef RAK_EROSION_CUDA
     exercise(1);
 #endif
     exercise(2);
 }
+#endif

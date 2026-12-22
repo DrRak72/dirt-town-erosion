@@ -41,6 +41,9 @@ struct Lock {
 enum class Stage { Rebuilding, Scanning, Settling, Running, Unloading, Done, Failed };
 
 struct Totals {
+#ifdef RAK_EROSION_GPU
+    cuda_flow::Profile gpu{};
+#endif
     double cut{}, fill{};            // Cubic meters that reached the game.
     double water{}, left{};          // Cubic meters of soil in the water, and off the map, less what came back.
     double returned{}, held{};       // Cubic meters put back at the springs, and waiting for its turn.
@@ -63,6 +66,15 @@ class Session {
     std::atomic<int> warmed{};
     std::atomic<int> riverMinutes{};
     std::atomic<int> rebuilt{};    // Blocks of the original map rebuilt so far.
+    int blockCount() const { return int(sampledBlock.size()); }
+    int builderCount() const { return int(builders.size()); }
+    // Read on the game thread only. A complete depth pass precedes the
+    // terrain sweep. Detail inspections can interrupt that sweep.
+    int scannedRows() const { return depthPasses ? frame.rows : int(depthRow); }
+    int totalRows() const { return frame.rows; }
+    int surveyed() const { return swept ? int(wet.size()) : int(sweep); }
+    int surveySize() const { return int(wet.size()); }
+    int checks() const { return int(probes.size()); }
     double rebuildMs{};            // Time until the original map was ready. Read it once `stage` leaves Rebuilding.
     std::atomic<bool> fromCopy{};  // The original map came from the saved copy.
     double tickMs{}, worst{};  // Total and longest time spent in `step`, for the log to read and clear.
@@ -72,12 +84,13 @@ class Session {
     std::atomic<bool> recycle{true};  // Return the soil that leaves the map to the springs.
     std::atomic<int> backend{};  // 0 CPU, 1 CUDA, 2 DirectCompute, -1 retry at 1 m, -2 CPU after device failure.
     std::atomic<double> gpuMs{};
+    std::atomic<int> gpuBudget{35};
     std::string deviceError;  // Read only after the worker publishes a negative backend.
     Link link;                 // Simulation thread only. The caller reads the game's queues into it.
     double stepMs{1000. / 60}; // Real time between steps, smoothed.
 
     // Call on the simulation thread. Throws if the ground can't be read.
-    Session(uintptr_t s, int who, const Engine& e, const Recipe& map, std::wstring cacheFolder, VisitSoil& visit, bool native = false)
+    Session(uintptr_t s, int who, const Engine& e, const Recipe& map, std::wstring cacheFolder, VisitSoil& visit, bool native = false, int requested = 0)
         : site(s), player(who), engine(e), recipe(map), folder(std::move(cacheFolder)), waiting(visit) {
         link.limited = who > 0;
         ground.native = native;
@@ -105,16 +118,22 @@ class Session {
         originX = g.x0, originZ = g.z0;
         physicalX = g.blocks;
         sampledBlock.assign(size_t(physicalX) * ((height + 31) / 32), 0);
+        // Leave CPU time for the game. Keep readers at below-normal priority.
+        const int threads = std::max(1, int(std::thread::hardware_concurrency()));
+        const int count = std::clamp(requested ? requested : threads / 2 - 1, 1, std::min({8, threads, blockCount()}));
+        builders.reserve(count);
+        probes.resize(std::min(blockCount(), 16));
         sampled = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!sampled) throw 3;
-        const int count = std::clamp(int(std::thread::hardware_concurrency()) / 4, 1, 4);
         for (int i = 0; i < count; ++i)
             if (HANDLE h = CreateThread(nullptr, 0, [](void* p) -> DWORD {
                     auto& s = *static_cast<Session*>(p);
                     try {
-                        s.build(s.joined++);
+                        s.build();
                     } catch (...) {
+                        s.stop = true;
                         s.stage = Stage::Failed;
+                        SetEvent(s.sampled);
                     }
                     return 0;
                 }, this, CREATE_SUSPENDED, nullptr))
@@ -123,7 +142,7 @@ class Session {
             CloseHandle(sampled);
             throw 3;
         }
-        buildersLeft = int(builders.size());
+        probing = buildersLeft = int(builders.size());
         for (HANDLE h : builders) SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL), ResumeThread(h);
     }
     // Waits for the background threads. A builder stops after its current block, and the physics checks for a stop at
@@ -132,8 +151,10 @@ class Session {
         stop = true;
         SetEvent(sampled);
         for (HANDLE h : builders) WaitForSingleObject(h, INFINITE), CloseHandle(h);
-        for (HANDLE h : {worker, finder})
-            if (h) WaitForSingleObject(h, INFINITE), CloseHandle(h);
+        // The worker creates the river finder. It may still be starting
+        // when a player leaves during the survey. Join before reading finder.
+        if (worker) WaitForSingleObject(worker, INFINITE), CloseHandle(worker);
+        if (finder) WaitForSingleObject(finder, INFINITE), CloseHandle(finder);
         CloseHandle(sampled);
     }
     Session(const Session&) = delete;
@@ -228,10 +249,11 @@ class Session {
     int physicalX{}, width{}, height{}, blocksX{}, blocksZ{}, originX{}, originZ{};
     HANDLE worker{}, finder{};
     std::vector<HANDLE> builders;
-    HANDLE sampled{};                    // Set once the first builder has looked for a saved copy.
-    std::atomic<int> joined{}, nextBlock{}, buildersLeft{};
+    HANDLE sampled{};                    // Set once the last probe worker has looked for a saved copy.
+    std::atomic<int> nextProbe{}, probing{}, nextBlock{}, buildersLeft{};
+    std::vector<std::array<float, 1024>> probes;
     std::atomic<bool> restored{};        // The original map is complete. Set by the last builder.
-    std::vector<uint8_t> sampledBlock;   // Blocks the first builder already made. Written before `sampled`.
+    std::vector<uint8_t> sampledBlock;   // Blocks already rebuilt by the probe workers. Written before `sampled`.
     uint64_t groundKey{};                // Names the saved copy. Written before `sampled`.
     Timer rebuildTimer;
     std::atomic<bool> stop{}, scanned{}, unloadWanted{}, linked{};
@@ -286,7 +308,9 @@ class Session {
     // Cover the whole depth map every two seconds.
     void watchWater(double seconds) {
         const int from = int(depthRow);
-        depthRow += frame.rows * seconds / 2;
+        // Do the first survey in half a simulated second. Only the initial
+        // pass changes, so normal water observations keep their cadence.
+        depthRow += frame.rows * seconds * (depthPasses ? .5 : 2.);
         const int to = std::min(frame.rows, int(depthRow));
         ground.depths(from, to, seen, wet);
         if (to < frame.rows) return;
@@ -342,7 +366,8 @@ class Session {
     void watchGround() {
         if (!depthPasses) return;
         const Timer timer;
-        const double limit = scanned ? .3 : 1.5;
+        // Only borrow extra time on the first scan, capped at 3 ms.
+        const double limit = scanned ? .3 : std::clamp(stepMs * .08, 1.5, 3.);
         for (int turn = 0; timer.ms() < limit; ++turn) {
             if (detailHead < details.size()) {
                 const int b = details[detailHead++];
@@ -456,32 +481,33 @@ class Session {
             if (z < height && x < width) original[size_t(z) * width + x] = std::abs(h) < 1e6f ? float(double(std::llround(double(h) * 1000)) / 1000) : h;
         }
     }
-    // The first builder makes 16 blocks spread over the map. Their heights name the saved copy, so a changed map gets a
-    // fresh rebuild. The others wait for it, then share out the remaining blocks.
-    void build(int me) {
+    // Build the cache probes concurrently. Hash the raw heights in the old
+    // order, before rounding, so existing GROUND01 files remain valid.
+    void build() {
         static thread_local std::array<Cell, 1024> cells;
-        const int last = int(sampledBlock.size());
-        if (me == 0) {
+        const int last = blockCount(), samples = int(probes.size());
+        for (int k; !stop && (k = nextProbe++) < samples;) {
+            const int b = int(int64_t(k) * last / samples);
+            if (!make(b, cells.data())) return;
+            put(b, cells.data());
+            for (int i = 0; i < 1024; ++i) probes[k][i] = cells[i].height();
+            sampledBlock[b] = 1;
+            ++rebuilt;
+        }
+        // All workers publish their separate slots before the last one
+        // looks up the cache. Cancellation also signals the manual-reset event.
+        if (--probing == 0) {
+            if (stop) return;
             uint64_t key = 14695981039346656037ull;
             for (int v : {width, height, originX, originZ}) fnv(key, &v, sizeof v);
-            const int samples = std::min(16, last);
-            for (int k = 0; k < samples; ++k) {
-                const int b = int(int64_t(k) * last / samples);
-                if (!make(b, cells.data())) break;
-                put(b, cells.data());
-                sampledBlock[b] = 1;
-                ++rebuilt;
-                for (const auto& c : cells) {
-                    const float h = c.height();
-                    fnv(key, &h, sizeof h);
-                }
-            }
+            for (const auto& heights : probes) fnv(key, heights.data(), heights.size() * sizeof(float));
             groundKey = key;
-            if (!stop && loadGround()) fromCopy = true;
+            fromCopy = loadGround();
             SetEvent(sampled);
-        } else {
-            WaitForSingleObject(sampled, INFINITE);
+        } else if (WaitForSingleObject(sampled, INFINITE) != WAIT_OBJECT_0) {
+            throw 3;
         }
+        if (stop) return;
         if (!fromCopy)
             for (int b; !stop && (b = nextBlock++) < last;)
                 if (!sampledBlock[b] && make(b, cells.data())) put(b, cells.data()), ++rebuilt;
@@ -769,6 +795,10 @@ class Session {
                 backend = -1;
                 return;
             }
+            gpu.interruptOn([](void* owner) {
+                auto& s = *static_cast<Session*>(owner);
+                return s.stop.load() || s.unloading();
+            }, this);
             backend = gpu.backend();
         }
 #endif
@@ -796,7 +826,10 @@ class Session {
         const auto simulate = [&] {
 #ifdef RAK_EROSION_GPU
             if (backend > 0) {
+                gpu.setBudget(gpuBudget.load());
                 if (gpu.advance(w, p, true)) {
+                    Lock lock(gate);
+                    totals.gpu = gpu.profile();
                     gpuMs = gpu.lastMs;
                     return;
                 }
@@ -844,7 +877,10 @@ class Session {
                 Sleep(5);
             }
             if (stop) return;
-            if (const int64_t behind = clockMs - next; behind > 10000) late += int(behind / 1000), next = clockMs;
+            // A paced solver can take longer than real time. Keep every bed
+            // update, but always let an explicit stop drain the queue immediately.
+            if (const int64_t behind = clockMs - next; behind > 10000 && backend != 2)
+                late += int(behind / 1000), next = clockMs;
             next += p.tick * 1000;
             if (const float want = speed; want != fast) {
                 for (size_t i = 0; i < w.size(); ++i) w.f[K][i] *= want / fast;

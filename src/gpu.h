@@ -11,7 +11,17 @@ struct Slice {
     float dx, dt, vdt, gdt, gdtn2, fastest, lim, band, pull, n2;
     bool nudge, hasLoad;
 };
+struct Profile {
+    // GPU timestamp intervals overlap CPU submission and blocking readback time.
+    double compute{}, upload{}, wait{}, pack{}, download{}, other{}, sleep{}, longest{};
+    double prepare{}, stress{}, turbulence{};
+    int valid{}, slices{}, steps{}, budget{};
+};
 struct Pool {
+    Profile stats{};
+    int budget = 100;
+    bool (*cancel)(void*){};
+    void* owner{};
     void* direct{};
     char adapter[128]{};
     float *data{}, *device{};
@@ -31,7 +41,7 @@ struct Pool {
 };
 bool directOpen(Pool&);
 bool directReserve(Pool&, int);
-bool directRun(Pool&, Slice, int, int);
+bool directRun(Pool&, Slice, int, int, bool);
 bool directDownload(Pool&, int);
 void directRelease(Pool&);
 }  // namespace erosion::cuda_flow
@@ -69,6 +79,9 @@ class Gpu {
     bool advance(World&, const Params&, bool nudge);
     const char* error() const { return pool.failure; }
     double lastMs{};
+    void setBudget(int percent) { pool.budget = std::clamp(percent, 10, 100); }
+    void interruptOn(bool (*test)(void*), void* owner) { pool.cancel = test; pool.owner = owner; }
+    const cuda_flow::Profile& profile() const { return pool.stats; }
 };
 
 namespace cuda_flow {
@@ -130,6 +143,9 @@ inline void Gpu::unpack(World& w) {
 inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
     const int n = substeps(w, p, float(p.tick));
     const float dt = float(p.tick) / n;
+    pool.stats.steps = n;
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](auto when) { return std::chrono::duration<double, std::milli>(Clock::now() - when).count(); };
     int resident = 0;
     for (int k = 0; k < n;) {
         const int tiles = int(w.use.size()) + 1;
@@ -144,13 +160,17 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
             // the device, so restart from the original state with more room.
             k = resident = 0;
         }
-        if (resident < tiles) pack(w, resident);
+        if (resident < tiles) {
+            const auto begin = Clock::now();
+            pack(w, resident);
+            pool.stats.pack += elapsed(begin);
+        }
         const cuda_flow::Slice slice{pool.capacity * 64, tiles * 64, p.dx, dt, dt / p.dx, gravity * dt / p.dx,
                                      gravity * dt * p.n2, .45f * p.dx / dt, std::min(p.share, .7f) * p.dx / dt,
                                      p.band, dt / p.pull, p.n2, nudge, w.hasLoad};
         const int count = std::min(8, n - k);
         if (pool.direct) {
-            if (!directRun(pool, slice, resident, count)) return false;
+            if (!directRun(pool, slice, resident, count, k + count == n)) return false;
         }
 #ifdef RAK_EROSION_CUDA
         else if (!pool.run(slice, resident, count)) return false;
@@ -163,7 +183,9 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
         });
     }
     if (pool.direct) {
+        const auto begin = Clock::now();
         if (!directDownload(pool, resident)) return false;
+        pool.stats.download += elapsed(begin);
     }
 #ifdef RAK_EROSION_CUDA
     else if (!pool.download(resident)) return false;
@@ -178,12 +200,23 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
 inline bool Gpu::advance(World& w, const Params& p, bool nudge) {
     if (!backend()) return false;
     const auto start = std::chrono::steady_clock::now();
+    pool.stats = {};
+    pool.stats.budget = pool.budget;
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto since = [&](auto when) { return std::chrono::duration<double, std::milli>(now() - when).count(); };
     refresh(w, nudge);
     layer(w, p);
+    pool.stats.prepare = since(start);
     if (!w.use.empty() && !solve(w, p, nudge)) return false;
+    const auto beforeStress = now();
     stress(w, p);
+    pool.stats.stress = since(beforeStress);
+    const auto beforeEddies = now();
     turbulence(w, p);
+    pool.stats.turbulence = since(beforeEddies);
     lastMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const auto& t = pool.stats;
+    pool.stats.other = lastMs - t.wait - t.pack - t.download - t.sleep;
     w.flowMs += lastMs;
     return true;
 }

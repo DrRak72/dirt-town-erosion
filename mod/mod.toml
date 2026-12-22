@@ -6,7 +6,7 @@ loader = "4.0"
 game = ["8bc760ee0dcf"]
 enabled = true
 needs = ["rak_erosion.dll"]
-events = ["tick"]
+events = ["tick", "frame"]
 
 [[setting]]
 name = "erosion"
@@ -31,3 +31,21 @@ help = "Use 25 cm flow with CUDA or DirectCompute. Turn this off for 1 m CPU flo
 name = "recycle"
 default = "1"
 help = "Return the soil that a river carries off the map to the springs that feed that river. Turn this off for clean springs, which cut the riverbed down to gravel over time. Applies right away."
+
+[[setting]]
+name = "builders"
+default = "0"
+control = "number"
+min = 0
+max = 8
+step = 1
+help = "Background ground builders. 0 chooses automatically. Lower this if map preparation slows the game. Applies next start."
+
+[[setting]]
+name = "gpu budget"
+default = "0"
+control = "number"
+min = 0
+max = 100
+step = 5
+help = "DirectCompute pacing. 0 adjusts GPU time for a 30 FPS target. 10 to 100 sets a fixed percentage. 100 disables pacing. Lower budgets slow erosion without changing grid size or physics. Applies on the next solver advance."
