@@ -42,6 +42,15 @@ KERNEL(start) {
     INDEX;
     if (i >= PARAM.end) return;
     Neighbors n = neighbors(ARG i);
+#ifndef __CUDACC__
+    // Only skip initially empty tiles with zero velocities and load.
+    // Keep trace depths, sources, imposed levels and nudges live.
+    if (v(H, i) != 0 || v(Q, i) != 0 || v(R, i) != 0 || v(S, i) != 0 || v(M, i) != 0 ||
+        v(LIFT, i) != 0 || v(SRC, i) != 0 || v(LEVEL, i) > -1e8f ||
+        (PARAM.nudge && fabsf(v(TARGET, i)) > PARAM.band) ||
+        !isfinite(v(EXPORT_MASS, i) + v(REM, i))) wake(i);
+    if (v(H, i) != 0) wetEdge(i, n);
+#endif
     v(VX, i) = velocity(ARG i, n.right, Q);
     v(VZ, i) = velocity(ARG i, n.down, R);
     const float full = v(H, i) + v(LIFT, i);
@@ -69,8 +78,13 @@ FLOW float advect(VIEW int i, int back, int ahead, int lo, int hi, int corner, i
 KERNEL(momentum) {
     INDEX;
     if (i >= PARAM.end) return;
+#ifndef __CUDACC__
+    if (sleeping(i)) return;
+#endif
     Neighbors n = neighbors(ARG i);
-    if (v(H, i) + v(H, n.right) + v(H, n.down) == 0) {
+    // upstream() subtracts a nonnegative rise. Neither face can pass the
+    // existing 2 mm test if all three depths fall below it, even on a slope.
+    if (v(H, i) < .002f && v(H, n.right) < .002f && v(H, n.down) < .002f) {
         v(PX, i) = v(PZ, i) = 0;
         return;
     }
@@ -98,6 +112,9 @@ FLOW void slow(VIEW int i, int ahead, int side, int diagonal, int pred, int tran
 KERNEL(friction) {
     INDEX;
     if (i >= PARAM.end) return;
+#ifndef __CUDACC__
+    if (!flags[snapshot(i)]) return;
+#endif
     const Neighbors n = neighbors(ARG i);
     slow(ARG i, n.right, n.up, n.northeast, PX, PZ, VX, Q, DRAGX);
     slow(ARG i, n.down, n.left, n.southwest, PZ, PX, VZ, R, DRAGZ);
@@ -105,6 +122,15 @@ KERNEL(friction) {
 KERNEL(budget) {
     INDEX;
     if (i >= PARAM.end) return;
+#ifndef __CUDACC__
+    if (!flags[snapshot(i)]) return;
+#endif
+    // A dry donor has zero budget. Still run flux and update because its
+    // neighbors can send water and suspended sediment into the cell.
+    if (v(H, i) == 0 && v(C, i) == 0) {
+        v(KEEP, i) = 0;
+        return;
+    }
     const Neighbors n = neighbors(ARG i);
     const float outgoing = (fmaxf(0.f, v(Q, i)) - fminf(0.f, v(Q, n.left))) + (fmaxf(0.f, v(R, i)) - fminf(0.f, v(R, n.up)));
     v(KEEP, i) = fminf(1.f, divide(PARAM.lim * v(H, i), fmaxf(1e-9f, outgoing)));
@@ -122,6 +148,9 @@ FLOW void faceFlux(VIEW int i, int j, int q, int u, int sand, int mud, float rol
 KERNEL(flux) {
     INDEX;
     if (i >= PARAM.end) return;
+#ifndef __CUDACC__
+    if (!flags[snapshot(i)]) return;
+#endif
     const Neighbors n = neighbors(ARG i);
     const bool moving = v(Q, i) != 0 || v(R, i) != 0;
     faceFlux(ARG i, n.right, Q, VX, SQ, MQ, moving ? v(ROLLX, i) : 0.f);
@@ -150,6 +179,11 @@ FLOW void turn(VIEW Neighbors n, int i, int a, int fx, int fz, int mix, float x,
 KERNEL(diagonal) {
     INDEX;
     if (i >= PARAM.end) return;
+#ifndef __CUDACC__
+    if (!flags[snapshot(i)]) return;
+#endif
+    // through(a, 0) is zero for either sign of a.
+    if (v(Q, i) == 0 || v(R, i) == 0) return;
     Neighbors n = neighbors(ARG i);
     const float x = through(v(Q, n.left), v(Q, i)), z = through(v(R, n.up), v(R, i));
     const float a = fabsf(x), b = fabsf(z), sharedFlow = .5f * fminf(a, b);
@@ -161,6 +195,13 @@ KERNEL(diagonal) {
 KERNEL(update) {
     INDEX;
     if (i >= PARAM.end) return;
+#ifndef __CUDACC__
+    if (!flags[snapshot(i)]) {
+        // Word 1 belongs to the sentinel, outside the wet masks.
+        if (last && (i & 63) == 0) InterlockedAdd(flags[1], 1u);
+        return;
+    }
+#endif
     Neighbors n = neighbors(ARG i);
     const float dv = (__fmaf_rn(PARAM.dx, v(SRC, i), v(Q, n.left)) + v(R, n.up)) - (v(Q, i) + v(R, i));
     const float ds = (v(SQ, n.left) + v(SR, n.up)) - (v(SQ, i) + v(SR, i));
@@ -192,6 +233,11 @@ KERNEL(update) {
             v(REM, i) = float(sum - double(v(EXPORT_MASS, i)));
         }
     }
+#ifndef __CUDACC__
+    // Momentum snapshots the active set before any update can change it.
+    // Incoming water wakes the next ring on the very next substep.
+    if (v(H, i) == 0 && h != 0) wetEdge(i, n);
+#endif
     v(H, i) = h;
     v(S, i) = sand;
     v(M, i) = mud;
@@ -209,7 +255,7 @@ KERNEL(update) {
     }
 #else
     if (last) {
-        if (h >= .002f) InterlockedOr(flags[i >> 5], 1u << (i & 31));
+        if (last == 1 && h >= .002f) InterlockedOr(flags[i >> 5], 1u << (i & 31));
         if (!isfinite(h + sand + mud + v(Q, i) + v(R, i) + v(EXPORT_MASS, i) + v(REM, i))) InterlockedOr(flags[0], 1u);
     }
 #endif

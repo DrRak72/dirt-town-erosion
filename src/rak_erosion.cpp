@@ -274,6 +274,8 @@ void report() {
         const auto& g = t.gpu;
         api->Log(modId, "DirectCompute %d steps, budget %d%%, render %.1f ms. GPU timestamps %d/%d bursts: setup %.1f ms, compute %.1f ms, longest %.1f ms.",
                  g.steps, g.budget, renderMs.load(), g.valid, g.slices, g.upload, g.compute, g.longest);
+        api->Log(modId, "DirectCompute %d flag readbacks, %.2f MB already resident, %.1f%% dry tiles skipped at batch ends.",
+                 g.reads, double(g.reused) / 1e6, g.sampledTiles ? 100. * g.dryTiles / g.sampledTiles : 0.);
         api->Log(modId, "Wall ms: prepare %.1f, pack %.1f, submit and wait %.1f, pacing %.1f, download %.1f, stress %.1f, turbulence %.1f, other %.1f.",
                  g.prepare, g.pack, g.wait, g.sleep, g.download, g.stress, g.turbulence, g.other - g.prepare - g.stress - g.turbulence);
     }

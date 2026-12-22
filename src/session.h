@@ -11,6 +11,7 @@
 #ifdef RAK_EROSION_GPU
 #include "gpu.h"
 #endif
+#include <bit>
 #include <deque>
 #include <atomic>
 #include <cstdio>
@@ -281,7 +282,7 @@ class Session {
     std::vector<double> sum;         // Sum of heights at the last look, to notice changes.
     std::vector<int> details;
     size_t detailHead{}, sweep{}, activeSweep{}, jobHead{};
-    int depthPasses{}, cellHead{};
+    int depthPasses{};
     bool swept{};
     std::vector<int> activeList;
     std::vector<Job> doing;
@@ -397,7 +398,6 @@ class Session {
         if (jobHead == doing.size()) {
             doing.clear();
             jobHead = 0;
-            cellHead = 0;
             Lock lock(gate);
             doing.swap(jobs);
         }
@@ -417,10 +417,11 @@ class Session {
         const Timer timer;
         const auto may = [&] { return room() && (link.limited || timer.ms() < 1.25); };
         while (jobHead < doing.size() && may()) {
-            const Job& job = doing[jobHead];
-            for (; cellHead < 64 && may(); ++cellHead) {
+            Job& job = doing[jobHead];
+            while (job.changed && may()) {
+                const int cellHead = std::countr_zero(job.changed);
+                job.changed &= job.changed - 1;
                 const float want = job.change[cellHead];
-                if (!want) continue;
                 answer.asked |= uint64_t(1) << cellHead;
                 const int r = job.block / blocksX * 8 + cellHead / 8, c = job.block % blocksX * 8 + cellHead % 8;
                 int written = 0;
@@ -439,13 +440,12 @@ class Session {
                 Lock lock(gate);
                 (made < 0 ? totals.cut : totals.fill) += std::abs(volume);
             }
-            if (cellHead < 64) return;
+            if (job.changed) return;
             ground.inspect(job.block, uint32_t(clock), answer);
             answer.wrote = true;
             look[job.block] = uint32_t(clock);
             post(answer);
             answer = {};
-            cellHead = 0;
             ++jobHead;
         }
     }
@@ -953,6 +953,7 @@ class Session {
     static constexpr float tiny = 1e-4f;  // Changes under 0.1 mm a cell aren't worth a write.
     static constexpr uint32_t refusalWait = 10;  // Seconds until the second and last try of a change that the game refused.
     std::vector<uint8_t> tries;  // Final writes tried on each cell. A refused one counts as half of the limit.
+    int64_t nextInventory{};
     std::vector<int> layers;  // Keep adjacent blocks near the same pass, even through a slow link.
     // A cut can span all 16 columns. Fills need at least half a millimeter per column.
     int cost(float change) const {
@@ -1004,6 +1005,7 @@ class Session {
             Lock lock(gate);
             totals.dropped = dropped, totals.carried = std::max(0., held - dropped - totals.water), totals.columns = columns;
         }
+        nextInventory = clockMs + 1000;
         stage = Stage::Unloading;
     }
     // Cancel refused cuts against pending deposits. Spread refused fills across wet
@@ -1053,6 +1055,7 @@ class Session {
             each(w, b, [&](int k, int i, size_t cell) {
                 const float acc = w.f[ACC][i];
                 if (!(std::abs(acc) > tiny) || !open(i, cell)) return;
+                job.changed |= uint64_t(1) << k;
                 job.change[k] = std::min(acc, Relief::lift);
                 if (budget > 0) job.shape[k].sample(w, i, true, ground.native);
                 columns += remaining(acc);
@@ -1068,7 +1071,12 @@ class Session {
             busy[b] = need, budget -= need;
             out.push_back(job);
         }
-        count(w);
+        // The intermediate inventory only feeds the HUD and log. Keep the
+        // live column estimate every pass and always take a final exact sum.
+        if (!work || clockMs >= nextInventory) {
+            count(w);
+            nextInventory = clockMs + 1000;
+        }
         Lock lock(gate);
         dispatch(out);
         totals.columns = columns;
@@ -1105,6 +1113,8 @@ class Session {
                 // Also finish a cut that is too small for a normal step but reaches the gravel line.
                 const bool last = acc < -.003f && w.bed(i) - w.f[ZMIN][i] < .003f;
                 if ((std::abs(acc) < p.step / 2 && !last) || !w.accepts(i, acc)) continue;
+                if (!acc) continue;
+                job.changed |= uint64_t(1) << k;
                 job.change[k] = acc;
                 job.shape[k].sample(w, i, false, ground.native);
                 ++n;

@@ -22,13 +22,13 @@ using Microsoft::WRL::ComPtr;
 struct Constants {
     int pitch, end;
     float dx, dt, vdt, gdt, gdtn2, fastest, lim, band, pull, n2;
-    UINT nudge, hasLoad, last, groupsX;
+    UINT nudge, hasLoad, last, initialEnd;
 };
 static_assert(sizeof(Constants) == 64 && sizeof(Neighbors) == 28);
 
 struct TileBuffers {
     ComPtr<ID3D11Buffer> flow, flags, links, staging;
-    ComPtr<ID3D11UnorderedAccessView> flowView, flagView, scratchView;
+    ComPtr<ID3D11UnorderedAccessView> flowView, flagView, maskView, scratchView;
     ComPtr<ID3D11ShaderResourceView> linkView;
     std::unique_ptr<float[]> data;
     std::unique_ptr<Neighbors[]> adj;
@@ -43,9 +43,10 @@ struct Direct {
     ComPtr<ID3D11Buffer> constants;
     TileBuffers tiles;
     using Clock = std::chrono::steady_clock;
-    ComPtr<ID3D11Query> disjoint, stamp[3];
+    ComPtr<ID3D11Query> disjoint, stamp[17];
     bool timing{};
-    double stepMs = 6.0, oversleep{};
+    double stepMs = 6.0;
+    int lastCells{}, initialEnd{};
     void initQueries() {
         D3D11_QUERY_DESC desc{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
         if (FAILED(device->CreateQuery(&desc, &disjoint))) return;
@@ -59,28 +60,29 @@ struct Direct {
         context->Begin(disjoint.Get());
         context->End(stamp[0].Get());
     }
-    void end() {
-        if (!timing) return;
-        context->End(stamp[2].Get());
-        context->End(disjoint.Get());
-    }
-    // The following staging Map normally completes the queries. Never spin or
-    // force another submission if the driver doesn't have the answer yet.
-    double measure(Profile& stats, double fallback) {
-        ++stats.slices;
+    // One disjoint interval around up to eight submissions. Each burst
+    // has its own pair of timestamps so pacing gaps are never timed as work.
+    double measure(Profile& stats, int bursts, double fallback) {
+        stats.slices += bursts;
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock{};
         if (!timing || context->GetData(disjoint.Get(), &clock, sizeof clock, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
             clock.Disjoint || !clock.Frequency) return fallback;
-        UINT64 t[3]{};
-        for (int i = 0; i < 3; ++i)
-            if (context->GetData(stamp[i].Get(), &t[i], sizeof t[i], D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return fallback;
-        if (t[2] <= t[1] || t[1] < t[0]) return fallback;
+        UINT64 t[17]{};
+        for (int i = 0; i <= 2 * bursts; ++i) {
+            if (context->GetData(stamp[i].Get(), &t[i], sizeof t[i], D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+                (i && t[i] < t[i - 1])) return fallback;
+        }
         const double ms = 1000. / clock.Frequency;
         stats.upload += (t[1] - t[0]) * ms;
-        stats.compute += (t[2] - t[1]) * ms;
-        stats.longest = std::max(stats.longest, (t[2] - t[1]) * ms);
-        ++stats.valid;
-        return (t[2] - t[0]) * ms;
+        double compute = 0;
+        for (int i = 1; i <= bursts; ++i) {
+            const double cost = (t[2*i] - t[2*i-1]) * ms;
+            stats.longest = std::max(stats.longest, cost);
+            compute += cost;
+        }
+        stats.compute += compute;
+        stats.valid += bursts;
+        return compute;
     }
 
     HRESULT buffer(ComPtr<ID3D11Buffer>& out, UINT bytes, UINT bind, UINT stride = 0) {
@@ -116,6 +118,7 @@ struct Direct {
 void directRelease(Pool& pool) {
     delete static_cast<Direct*>(pool.direct);
     pool.direct = nullptr;
+    pool.mirrored = 0;
     pool.capacity = 0;
     pool.data = nullptr;
     pool.adj = nullptr;
@@ -176,7 +179,7 @@ bool directReserve(Pool& pool, int tiles) {
     // The single structured buffer has a limit of 2^27 elements. On an
     // integrated GPU leave at least half the available budget for the game.
     constexpr UINT row = 64 * sizeof(float);
-    constexpr UINT perTile = (fields + outputs) * row + sizeof(Neighbors) + 2 * sizeof(UINT);
+    constexpr UINT perTile = (fields + outputs) * row + sizeof(Neighbors) + 4 * sizeof(UINT);
     int limit = (1 << D3D11_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP) / (fields * 64);
     DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
     if (d.adapter && SUCCEEDED(d.adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)) && memory.Budget) {
@@ -186,7 +189,7 @@ bool directReserve(Pool& pool, int tiles) {
     if (tiles > limit) return failed(pool, "active water exceeds memory budget", E_OUTOFMEMORY);
     const UINT n = std::min(tiles + std::max(32, tiles / 4), limit);
     DX_CHECK(d.buffer(b.flow, n * fields * row, D3D11_BIND_UNORDERED_ACCESS, sizeof(float)));
-    DX_CHECK(d.buffer(b.flags, n * 2 * sizeof(UINT), D3D11_BIND_UNORDERED_ACCESS, sizeof(UINT)));
+    DX_CHECK(d.buffer(b.flags, n * 4 * sizeof(UINT), D3D11_BIND_UNORDERED_ACCESS, sizeof(UINT)));
     DX_CHECK(d.buffer(b.links, n * sizeof(Neighbors), D3D11_BIND_SHADER_RESOURCE, sizeof(Neighbors)));
     DX_CHECK(d.buffer(b.staging, n * outputs * row, 0));
     DX_CHECK(d.device->CreateUnorderedAccessView(b.flow.Get(), nullptr, &b.flowView));
@@ -198,6 +201,11 @@ bool directReserve(Pool& pool, int tiles) {
     view.Buffer.NumElements = (fields - inputs) * n * 64;
     DX_CHECK(d.device->CreateUnorderedAccessView(b.flow.Get(), &view, &b.scratchView));
     DX_CHECK(d.device->CreateUnorderedAccessView(b.flags.Get(), nullptr, &b.flagView));
+    // Clear just the readback masks between batches. The two tile state
+    // planes after them persist for all substeps of the current advance.
+    view.Buffer.FirstElement = 0;
+    view.Buffer.NumElements = 2 * n;
+    DX_CHECK(d.device->CreateUnorderedAccessView(b.flags.Get(), &view, &b.maskView));
     DX_CHECK(d.device->CreateShaderResourceView(b.links.Get(), nullptr, &b.linkView));
     b.data.reset(new (std::nothrow) float[n * inputs * 64]{});
     b.adj.reset(new (std::nothrow) Neighbors[n]);
@@ -206,6 +214,7 @@ bool directReserve(Pool& pool, int tiles) {
     pool.data = b.data.get();
     pool.adj = b.adj.get();
     pool.wet = b.wet.get();
+    pool.mirrored = 0;
     pool.capacity = n;
     ID3D11UnorderedAccessView* views[] = {b.flowView.Get(), b.flagView.Get()};
     d.context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
@@ -222,11 +231,16 @@ bool directRun(Pool& pool, Slice p, int resident, int steps, bool finalBatch) {
     auto* ctx = d.context.Get();
     d.begin();
     const UINT zeros[4]{};
-    ctx->ClearUnorderedAccessViewUint(b.flagView.Get(), zeros);
+    if (!resident) d.initialEnd = p.end;
+    ctx->ClearUnorderedAccessViewUint(resident ? b.maskView.Get() : b.flagView.Get(), zeros);
     if (!resident) ctx->ClearUnorderedAccessViewUint(b.scratchView.Get(), zeros);
     if (resident * 64 < p.end) {
         // Preserve every existing tile on the device while the front grows.
         for (int k = 0; k < inputs; ++k) {
+            if (!(pool.changed & (1u << k))) {
+                pool.stats.reused += p.end * sizeof(float);
+                continue;
+            }
             const int first = k * p.pitch + resident * 64;
             const D3D11_BOX box{UINT(first * sizeof(float)), 0, 0, UINT((k * p.pitch + p.end) * sizeof(float)), 1, 1};
             ctx->UpdateSubresource(b.flow.Get(), 0, &box, pool.data + first, 0, 0);
@@ -238,8 +252,11 @@ bool directRun(Pool& pool, Slice p, int resident, int steps, bool finalBatch) {
         ctx->UpdateSubresource(b.links.Get(), 0, &box, pool.adj, 0, 0);
     }
     const UINT groups = (p.end - 64 + 127) / 128;
+    // 2 requests the nonfinite check alone. No flood mask is needed
+    // on the last batch or when there are no front tiles to expand.
+    const UINT check = finalBatch ? 2 : 1;
     Constants constants{p.pitch, p.end, p.dx, p.dt, p.vdt, p.gdt, p.gdtn2, p.fastest, p.lim, p.band, p.pull, p.n2,
-                        p.nudge, p.hasLoad, steps == 1, groups};
+                        p.nudge, p.hasLoad, steps == 1 ? check : 0, UINT(d.initialEnd)};
     ctx->UpdateSubresource(d.constants.Get(), 0, nullptr, &constants, 0, 0);
     auto dispatch = [&](const ComPtr<ID3D11ComputeShader>& shader) {
         ctx->CSSetShader(shader.Get(), nullptr, 0);
@@ -247,13 +264,29 @@ bool directRun(Pool& pool, Slice p, int resident, int steps, bool finalBatch) {
     };
     if (d.timing) ctx->End(d.stamp[1].Get());
     if (!resident) dispatch(d.start);
-    int first = 0;
-    // Keep the original eight-step flood front and numerical boundaries.
-    // Split only submission to the GPU, aiming at short bursts for the renderer.
-    const auto limit = [&] {
-        return pool.budget == 100 ? steps : int(std::clamp(6. / std::max(.01, d.stepMs), 1., 8.));
+    // Pace the producer without forcing the render queue to finish before
+    // every submission. The original wet-mask boundary limits queue depth.
+    // A previous flood or another site can have a very different cost.
+    // Scale the first prediction before issuing work on the new footprint.
+    if (p.end != d.lastCells) {
+        const int previous = d.lastCells ? d.lastCells : 960000;
+        d.stepMs = std::clamp(d.stepMs * p.end / previous, .03, 20.);
+        d.lastCells = p.end;
+    }
+    const int burst = pool.budget == 100 ? steps : int(std::clamp(6. / std::max(.01, d.stepMs), 1., 8.));
+    const auto pace = [&](double target) {
+        const auto start = Clock::now();
+        const double left = target - std::chrono::duration<double, std::milli>(start - begin).count();
+        if (left <= .25 || pool.budget == 100) return;
+        const auto until = start + std::chrono::duration<double, std::milli>(std::min(50., left));
+        while (Clock::now() < until) {
+            if (pool.cancel && pool.cancel(pool.owner)) break;
+            std::this_thread::sleep_until(std::min(until, Clock::now() + std::chrono::duration<double, std::milli>(5)));
+        }
+        pool.stats.sleep += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     };
-    int burst = limit();
+    const double priorSleep = pool.stats.sleep;
+    int bursts = 0;
     for (int k = 0; k < steps; ++k) {
         dispatch(d.momentum);
         dispatch(d.friction);
@@ -261,45 +294,30 @@ bool directRun(Pool& pool, Slice p, int resident, int steps, bool finalBatch) {
         dispatch(d.flux);
         if (p.hasLoad) dispatch(d.diagonal);
         if (k && k + 1 == steps) {
-            constants.last = 1;
+            constants.last = check;
             ctx->UpdateSubresource(d.constants.Get(), 0, nullptr, &constants, 0, 0);
         }
         dispatch(d.update);
-        const int done = k + 1 - first;
-        const bool last = k + 1 == steps;
-        if (!last && done < burst) continue;
-        d.end();
-        // Intermediate fences need only one word. Wet masks are consumed
-        // exclusively at non-final expansion boundaries.
-        const UINT bytes = last && !finalBatch ? tiles * 2 * sizeof(UINT) : sizeof(UINT);
-        DX_CHECK(d.read(b.flags.Get(), pool.wet, bytes));
-        if (pool.wet[0]) return failed(pool, "returned nonfinite flow", E_FAIL);
-        const auto ready = Clock::now();
-        const double wall = std::chrono::duration<double, std::milli>(ready - begin).count();
-        pool.stats.wait += wall;
-        const double elapsed = d.measure(pool.stats, wall);
-        d.stepMs = .75 * d.stepMs + .25 * elapsed / done;
-        // Charge time already spent waiting to the budget. A slow driver or
-        // an alt-tab should never create an unbounded sleep debt.
-        const double pause = std::min(50., elapsed * 100. / pool.budget - wall - d.oversleep);
-        d.oversleep = 0;
-        if (pause > .25) {
-            const auto until = ready + std::chrono::duration<double, std::milli>(pause);
-            while (Clock::now() < until) {
-                if (pool.cancel && pool.cancel(pool.owner)) break;
-                std::this_thread::sleep_until(std::min(until, Clock::now() + std::chrono::duration<double, std::milli>(5)));
-            }
-            const double slept = std::chrono::duration<double, std::milli>(Clock::now() - ready).count();
-            pool.stats.sleep += slept;
-            d.oversleep = std::clamp(slept - pause, 0., 10.);
-        }
-        if (last) break;
-        first = k + 1;
-        burst = limit();
-        begin = Clock::now();
-        d.begin();
-        if (d.timing) ctx->End(d.stamp[1].Get());
+        if ((k + 1) % burst && k + 1 != steps) continue;
+        ++bursts;
+        if (d.timing) ctx->End(d.stamp[2 * bursts].Get());
+        if (k + 1 == steps) break;
+        ctx->Flush();
+        pace((k + 1) * d.stepMs * 100. / pool.budget);
+        if (d.timing) ctx->End(d.stamp[2 * bursts + 1].Get());
     }
+    if (d.timing) ctx->End(d.disjoint.Get());
+    DX_CHECK(d.read(b.flags.Get(), pool.wet, (finalBatch ? 2 : tiles * 2) * sizeof(UINT)));
+    ++pool.stats.reads;
+    pool.stats.dryTiles += pool.wet[1];
+    pool.stats.sampledTiles += tiles - 1;
+    if (pool.wet[0]) return failed(pool, "returned nonfinite flow", E_FAIL);
+    const double wall = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+    const double submit = std::max(0., wall - (pool.stats.sleep - priorSleep));
+    pool.stats.wait += submit;
+    const double elapsed = d.measure(pool.stats, bursts, submit);
+    d.stepMs = std::clamp(.4 * d.stepMs + .6 * elapsed / steps, .01, 20.);
+    pace(elapsed * 100. / pool.budget);
     return true;
 }
 

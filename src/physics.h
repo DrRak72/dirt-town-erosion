@@ -169,7 +169,7 @@ inline float suspendedSand(float shear, float fall) {
 // van Rijn-Wu bed-load velocity and the HEC-RAS total-load correction.
 // A grain in suspension moves with the water. Combine travel times for
 // the two modes. This changes sand flux, never the amount already moving.
-inline float sandSpeed(const World& w, const Params& p, int i) {
+inline float sandSpeed(const World& w, const Params& p, int i, float share) {
     const float h = w.f[H][i], shear = w.f[TE][i];
     // A new flood front or thin sheet has no previous bed shear estimate.
     if (!(h > .02f && shear > 0)) return 1;
@@ -178,7 +178,6 @@ inline float sandSpeed(const World& w, const Params& p, int i) {
     // The mean current stalls in front of an obstacle, but the whirl there moves the sand on. The flow step keeps a cell
     // from sending out more sand than it holds.
     if (w.f[SWEEP][i] > speed) return std::min(4.f, w.f[SWEEP][i] / std::max(speed, .01f));
-    const float share = suspendedSand(shear, p.ws);
     if (share >= 1) return 1;
     // Soulsby-Whitehouse threshold for already loose 0.25 mm quartz grains
     // in fresh water. The intact soil has a separate threshold for erosion.
@@ -197,7 +196,7 @@ inline bool joined(const World& w, int i, int j) {
 // Sand doesn't follow the mean current exactly. Spiral flow slants the water at the bed toward the inside of a bend, and
 // grains on a side slope roll downhill (Talmon and others 1995). Bars grow inside bends until the two balance. Leaves the
 // velocity across the current in DS and DM.
-inline void crossing(World& w, const Params& p, int i) {
+inline void crossing(World& w, const Params& p, int i, float share) {
     w.f[DS][i] = w.f[DM][i] = 0;
     const float h = w.f[H][i], shear = w.f[TE][i];
     if (!(h > .02f && shear > .1f && w.f[AZ][i] > 0)) return;
@@ -212,10 +211,11 @@ inline void crossing(World& w, const Params& p, int i) {
     // Rolling grains feel all of the slant. Suspended ones drift inward low in the water and outward near its surface.
     // Integrating both profiles over the depth leaves tanh(0.55 Rouse numbers) of the slant at the bed. The other factor
     // corrects slant(), which runs up to a third too high for this on a rough bed.
-    const float share = suspendedSand(shear, p.ws), rolling = 1 - share;
+    const float rolling = 1 - share;
     const float rouse = p.ws / (karman * std::sqrt(shear / density));
-    const float drift = std::tanh(.55f * rouse) * std::max(0.f, 1.28f - 1.9f * friction(w, p, i));
-    float across = (rolling + share * drift) * slant(w, p, i);
+    const float alpha = friction(w, p, i);
+    const float drift = std::tanh(.55f * rouse) * std::max(0.f, 1.28f - 1.9f * alpha);
+    float across = (rolling + share * drift) * slant(w.f[SPIN][i], alpha);
     const float pull = 9 * std::pow(grain / h, .3f) * std::sqrt(shear / (density * heavy * gravity * grain));
     across -= (slope(w.stride) * x - slope(1) * z) / (speed * pull);
     across *= w.f[AZ][i];
@@ -238,17 +238,25 @@ inline void layer(World& w, const Params& p) {
                 _mm256_store_ps(w.f[ZE] + i, _mm256_add_ps(w.beds(i), lift));
                 V wet = _mm256_cmp_ps(h, set(1e-5f), _CMP_GT_OQ), d = _mm256_max_ps(h, set(1e-5f));
                 loaded = any(loaded, any(_mm256_load_ps(w.f[S] + i), _mm256_load_ps(w.f[M] + i)));
+                // A completely dry row can still hold sediment and receive
+                // flow. Preserve its load above and refresh all face data below.
+                if (_mm256_movemask_ps(_mm256_cmp_ps(h, zero, _CMP_EQ_OQ)) == 255) {
+                    _mm256_store_ps(w.f[AZ] + i, set(1));
+                    for (int field : {DS, DM, STIR, ADEP, ADS, C, CM}) _mm256_store_ps(w.f[field] + i, zero);
+                    continue;
+                }
                 // Reuse the bed smoothing workspace for one flow interval.
                 for (int k = i; k < i + 8; ++k) {
-                    w.f[AZ][k] = sandSpeed(w, p, k);
-                    crossing(w, p, k);
                     const float depth = w.f[H][k], stress = w.f[TE][k];
+                    const float share = suspendedSand(stress, p.ws);
+                    w.f[AZ][k] = sandSpeed(w, p, k, share);
+                    crossing(w, p, k, share);
                     w.f[STIR][k] = stirring * depth * depth * std::sqrt(stress / density) / p.dx;
                     // Reserve h*D/dx for mixing in diagonal currents. Sand
                     // flux already includes its speed relative to the water.
                     const float mix = .5f * depth * depth * std::sqrt(stress / density) / p.dx;
                     w.f[ADEP][k] = mix;
-                    w.f[ADS][k] = mix > 0 ? mix * suspendedSand(stress, p.ws) / std::max(w.f[AZ][k], .001f) : 0;
+                    w.f[ADS][k] = mix > 0 ? mix * share / std::max(w.f[AZ][k], .001f) : 0;
                 }
                 const V flux = _mm256_mul_ps(_mm256_load_ps(w.f[S] + i), _mm256_load_ps(w.f[AZ] + i));
                 _mm256_store_ps(w.f[C] + i, _mm256_and_ps(wet, _mm256_div_ps(flux, d)));

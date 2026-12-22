@@ -192,9 +192,8 @@ inline float friction(const World& w, const Params& p, int i) {
     return std::min(.49f, std::sqrt(gravity * p.n2 * (1 + w.f[ROUGH][i]) / std::cbrt(std::max(w.f[H][i], .02f))) / karman);
 }
 // The sideways slant of the flow at the bed, positive toward the left of the current, which is inward in a left bend.
-inline float slant(const World& w, const Params& p, int i) {
-    const float spin = w.f[SPIN][i];
-    return spin == 0 ? 0 : 2 / (karman * karman) * (1 - .5f * friction(w, p, i)) * spin;
+inline float slant(float spin, float alpha) {
+    return spin == 0 ? 0 : 2 / (karman * karman) * (1 - .5f * alpha) * spin;
 }
 
 // Water that runs into a wall, a pillar, or a boulder dives and curls into a horseshoe around its foot. The force there
@@ -269,6 +268,9 @@ inline void turbulence(World& w, const Params& p) {
     // The bed step's work arrays are free here: the velocity in the middle of each cell, the eddies that start there, and
     // the bend.
     float *ux = w.f[DS], *uz = w.f[DM], *seams = w.f[DDEP], *bends = w.f[DDS];
+    // Friction depends only on roughness and depth, fixed throughout
+    // both sweeps and the spiral calculation. Borrow the bed step's scratch.
+    float* dragFactor = w.f[DLAG];
     const float per = 1 / p.dx;
     const auto rows = [&](auto visit) {  // Eight cells at a time.
         eachRow(w, [&](int by) {
@@ -303,7 +305,10 @@ inline void turbulence(World& w, const Params& p) {
             for (int k = 0; k < 2; ++k)
                 for (int c = 1; c <= reach; ++c) {
                     const float x = (k ? tz : -tz) * c, z = (k ? -tx : tx) * c;
-                    const int j = i + int(std::lround(x)) + st * int(std::lround(z));
+                    // Offsets lie in [-4,4]. Adding the half in double
+                    // preserves the float just below a half-cell boundary.
+                    const auto nearest = [](float t) { return int(double(t) + (t < 0 ? -.5 : .5)); };
+                    const int j = i + nearest(x) + st * nearest(z);
                     if (!deep(j)) break;
                     side[k] = ux[j] * tx + uz[j] * tz, ++cells;
                     open[k] += std::min(1.f, h[j] / h[i]) / reach;
@@ -318,7 +323,7 @@ inline void turbulence(World& w, const Params& p) {
             seams[i] = std::max(seamShare * differ * differ * std::max(0.f, 1 - calm), impact(w, p, i, ux, uz));
         }
     });
-    const auto update = [&](int i) {
+    const auto update = [&](int i, bool forward) {
         if (!deep(i) || w.bed(i) > 1e5f) { kt[i] = fall[i] = eddy[i] = gap[i] = drop[i] = spin[i] = 0; return; }
         const float in[4] = { q[i - 1], -q[i], r[i - st], -r[i] };  // Flow into this cell through each face.
         const float a = std::abs(q[i] + q[i - 1]), b = std::abs(r[i] + r[i - st]);
@@ -383,22 +388,47 @@ inline void turbulence(World& w, const Params& p) {
         gap[i] = g, drop[i] = d;
         const float e = std::max(carried / std::max({ through, out, 1e-4f }), seams[i]);
         eddy[i] = e > 1e-9f ? e : 0;
-        const float alpha = friction(w, p, i);
+        if (forward) dragFactor[i] = friction(w, p, i);
+        const float alpha = dragFactor[i];
         const float keep = fade(path * 2 * karman * karman * alpha / ((1 - 2 * alpha) * h[i]));
         const float s = through > 1e-6f ? turning / through * keep + bends[i] * (1 - keep) : bends[i];
         spin[i] = std::abs(s) > 1e-5f ? s : 0;
+    };
+    // The shallow-cell branch writes only zero state. Clear a whole
+    // eight-cell run in one pass and leave it zero on the reverse sweep.
+    const auto shallow = [&](int i) {
+        return !_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(h + i), set(.02f), _CMP_GT_OQ));
     };
     // One sweep each way, so that turbulence reaches the cells downstream whichever way the water runs. Every other block
     // row takes its turn, so that rows worked on at the same time never read each other.
     for (int turn : {0, 1})
         eachRow(w, [&](int by) {
             for (int y = by * 8; y < by * 8 + 8; ++y)
-                for (int a = w.rowStart[by]; a < w.rowStart[by + 1]; ++a)
-                    for (int i = w.at(y, w.use[a] * 8), e = i + 8; i < e; ++i) update(i);
+                for (int a = w.rowStart[by]; a < w.rowStart[by + 1]; ++a) {
+                    const int b = w.at(y, w.use[a] * 8);
+                    if (shallow(b)) {
+                        for (float* f : {kt, fall, eddy, gap, drop, spin}) _mm256_store_ps(f + b, _mm256_setzero_ps());
+                    } else for (int i = b; i < b + 8; ++i) update(i, true);
+                }
             for (int y = by * 8 + 7; y >= by * 8; --y)
-                for (int a = w.rowStart[by + 1] - 1; a >= w.rowStart[by]; --a)
-                    for (int b = w.at(y, w.use[a] * 8), i = b + 7; i >= b; --i) update(i);
+                for (int a = w.rowStart[by + 1] - 1; a >= w.rowStart[by]; --a) {
+                    const int b = w.at(y, w.use[a] * 8);
+                    if (!shallow(b))
+                        for (int i = b + 7; i >= b; --i) update(i, false);
+                }
         }, turn, 2);
+    // The spiral carries fast water toward the outer bank. Delft3D-FLOW equations 9.149 to 9.155: the stress that moves
+    // momentum across the current is beta |u|^2, with beta = (5 a - 15.6 a^2 + 37.5 a^3) depth / radius. That fit is for
+    // smooth beds. On rough ones, integrating the same profiles over the depth levels off at half of depth / radius.
+    float *along = seams, *cross = bends, *fx = w.f[SQ], *fz = w.f[SR];
+    const auto spiral = [&](int start) {
+        for (int i = start; i < start + 8; ++i) {
+            along[i] = cross[i] = 0;
+            if (spin[i] == 0) continue;
+            const float a = dragFactor[i], beta = std::min(.5f, a * (5 - a * (15.6f - 37.5f * a))) * spin[i];
+            along[i] = 2 * beta * ux[i] * uz[i], cross[i] = beta * (uz[i] * uz[i] - ux[i] * ux[i]);
+        }
+    };
     rows([&](int start) {
         for (int i = start; i < start + 8; ++i) {
             if (!deep(i)) { te[i] = tau[i]; continue; }
@@ -417,22 +447,13 @@ inline void turbulence(World& w, const Params& p) {
             }
             // Under the edge's own eddy the bed is sheltered from its turbulence, but not from a seam or an obstacle here.
             t += bedShare * density * std::max(eddy[i] * open, seams[i]);
-            const float across = slant(w, p, i);
+            const float across = spin[i] == 0 ? 0 : slant(spin[i], dragFactor[i]);
             t *= std::sqrt(1 + across * across);
             te[i] = t;
         }
-    });
-    // The spiral carries fast water toward the outer bank. Delft3D-FLOW equations 9.149 to 9.155: the stress that moves
-    // momentum across the current is beta |u|^2, with beta = (5 a - 15.6 a^2 + 37.5 a^3) depth / radius. That fit is for
-    // smooth beds. On rough ones, integrating the same profiles over the depth levels off at half of depth / radius.
-    float *along = seams, *cross = bends, *fx = w.f[SQ], *fz = w.f[SR];
-    rows([&](int start) {
-        for (int i = start; i < start + 8; ++i) {
-            along[i] = cross[i] = 0;
-            if (spin[i] == 0) continue;
-            const float a = friction(w, p, i), beta = std::min(.5f, a * (5 - a * (15.6f - 37.5f * a))) * spin[i];
-            along[i] = 2 * beta * ux[i] * uz[i], cross[i] = beta * (uz[i] * uz[i] - ux[i] * ux[i]);
-        }
+        // These arrays are local to the row until the face pass below.
+        // Reuse them immediately while velocity and drag are still hot.
+        spiral(start);
     });
     rows([&](int start) {
         for (int i = start; i < start + 8; ++i) {

@@ -96,6 +96,37 @@ void compare(Gpu& gpu, float dx, bool flood, bool nudge) {
 }
 }  // namespace
 
+// An unchanged plane can stay on the GPU only when every packed bit
+// matches. Exercise edits in the last tile, equal-size replacements and
+// smaller worlds using the same allocation. Force fresh uploads in control.
+void residency() {
+    Gpu cached;
+    CHECK(cached.open(2));
+    Params p = defaults();
+    p.dx = .25f;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int rows = pass == 2 ? 40 : 64;
+        World a(rows, 64), b(rows, 64);
+        seed(a, false);
+        seed(b, false);
+        Gpu fresh;
+        CHECK(fresh.open(2));
+        for (auto* w : {&a, &b}) {
+            const int i = w->at(rows - 1, 63);
+            w->f[Z][i] += .125f * pass;
+            w->f[SRC][i] = .01f * pass;
+            w->f[SEEN][i] += .5f * pass;
+            w->f[S][i] += .003f * pass;
+            w->f[OUT_REM][i] = pass == 1 ? -0.f : 0.f;
+        }
+        CHECK(cached.advance(a, p, true) && fresh.advance(b, p, true));
+        CHECK(a.live == b.live && a.steps == b.steps && a.dt == b.dt);
+        if (pass) CHECK(cached.profile().reused > 0);
+        for (int f : {H, HE, Q, R, S, M, OUT_, OUT_REM, TAU, TE, SPIN, SWEEP})
+            CHECK(!std::memcmp(a.f[f], b.f[f], a.size() * sizeof(float)));
+    }
+}
+
 void exercise(int backend) {
     World empty(9, 7);
     Gpu gpu;
@@ -120,5 +151,6 @@ int main() {
     exercise(1);
 #endif
     exercise(2);
+    residency();
 }
 #endif

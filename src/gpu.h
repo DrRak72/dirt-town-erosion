@@ -15,7 +15,8 @@ struct Profile {
     // GPU timestamp intervals overlap CPU submission and blocking readback time.
     double compute{}, upload{}, wait{}, pack{}, download{}, other{}, sleep{}, longest{};
     double prepare{}, stress{}, turbulence{};
-    int valid{}, slices{}, steps{}, budget{};
+    int valid{}, slices{}, steps{}, budget{}, reads{};
+    unsigned long long reused{}, dryTiles{}, sampledTiles{};
 };
 struct Pool {
     Profile stats{};
@@ -29,6 +30,10 @@ struct Pool {
     unsigned *wet{}, *flags{};
     void *stream{}, *event{};
     int capacity{};
+    // Host input planes mirror the last DirectCompute download. Only the
+    // seven output planes can be modified by the shaders.
+    int mirrored{};
+    unsigned changed{};
     char failure[192] = "GPU is closed";
 
     bool open();
@@ -102,6 +107,8 @@ inline void Gpu::pack(World& w, int resident) {
         for (int j = 0; j < cuda_flow::inputs; ++j)
             std::fill_n(pool.data + j * pitch, 64, j == cuda_flow::Z ? 1e6f : 0.f);
     }
+    const bool reuse = pool.direct && !resident && int(w.use.size()) + 1 <= pool.mirrored;
+    pool.changed = reuse ? 0u : (1u << cuda_flow::inputs) - 1;
     int next = std::max(1, resident);
     for (int b = 0; b < int(w.live.size()); ++b)
         if (w.live[b] && !offset[b]) offset[b] = 64 * next++;
@@ -115,13 +122,26 @@ inline void Gpu::pack(World& w, int resident) {
         pool.adj[o / 64] = {get(y, x - 1), get(y, x + 1), get(y - 1, x), get(y + 1, x), get(y - 1, x + 1), get(y + 1, x - 1), get(y + 1, x + 1)};
         if (o / 64 < resident) continue;
         const int i = w.at(y * 8, x * 8);
-        for (int j = 0; j < cuda_flow::TARGET; ++j)
-            for (int r = 0; r < 8; ++r)
-                std::memcpy(pool.data + j * pitch + o + r * 8, w.f[cuda_flow::mapping[j]] + i + r * w.stride, 32);
+        for (int j = 0; j < cuda_flow::TARGET; ++j) {
+            float* dst = pool.data + j * pitch + o;
+            const float* src = w.f[cuda_flow::mapping[j]] + i;
+            // Compare by packed slot, even if the tile order changed. Stop
+            // comparing a plane on the first different bit, including -0.
+            int r = 0;
+            if (!(pool.changed & (1u << j))) {
+                while (r < 8 && !std::memcmp(dst + r * 8, src + r * w.stride, 32)) ++r;
+                if (r == 8) continue;
+                pool.changed |= 1u << j;
+            }
+            for (; r < 8; ++r) std::memcpy(dst + r * 8, src + r * w.stride, 32);
+        }
         for (int r = 0; r < 8; ++r) {
             const int k = i + r * w.stride;
             const V target = _mm256_add_ps(_mm256_load_ps(w.f[SEEN] + k), _mm256_load_ps(w.f[OFFSET] + k));
-            _mm256_storeu_ps(pool.data + cuda_flow::TARGET * pitch + o + r * 8, target);
+            auto* dst = pool.data + cuda_flow::TARGET * pitch + o + r * 8;
+            if (!(pool.changed & (1u << cuda_flow::TARGET)) && !std::memcmp(dst, &target, 32)) continue;
+            pool.changed |= 1u << cuda_flow::TARGET;
+            _mm256_storeu_ps(dst, target);
         }
     }
 }
@@ -170,7 +190,7 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
                                      p.band, dt / p.pull, p.n2, nudge, w.hasLoad};
         const int count = std::min(8, n - k);
         if (pool.direct) {
-            if (!directRun(pool, slice, resident, count, k + count == n)) return false;
+            if (!directRun(pool, slice, resident, count, k + count == n || w.front.empty())) return false;
         }
 #ifdef RAK_EROSION_CUDA
         else if (!pool.run(slice, resident, count)) return false;
@@ -185,6 +205,7 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge) {
     if (pool.direct) {
         const auto begin = Clock::now();
         if (!directDownload(pool, resident)) return false;
+        pool.mirrored = resident;
         pool.stats.download += elapsed(begin);
     }
 #ifdef RAK_EROSION_CUDA
