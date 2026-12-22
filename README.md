@@ -15,12 +15,9 @@ Version 0.8.6 shows how much work remains when you stop erosion. It retains 0.8.
 
 ## Install
 
-There's no prebuilt DLL here, so you have to build it first.
-
-1. [Build the mod](#build-and-test).
-2. Close the game.
-3. Make a `rak_erosion` folder in the `mods` folder next to `dirttown.exe`.
-4. Copy `mod\mod.toml` and `mod\rak_erosion.dll` into it.
+1. Download the **RakErosion** ZIP ending in `-win64.zip` from [GitHub Releases](https://github.com/DrRak72/dirt-town-erosion/releases). This build includes DirectCompute and CPU fallback. For CUDA, [build from source](#build-and-test).
+2. Close the game and back up your save.
+3. Extract the ZIP into the `mods` folder next to `dirttown.exe`. Check that `mods\rak_erosion` contains `mod.toml` and `rak_erosion.dll`.
 
 If you're upgrading, replace both files. The mod uses `mod.toml` to receive frame events and show the GPU budget and builder settings.
 
@@ -159,6 +156,8 @@ An empty send queue means that the game sent the changes. It doesn't mean that t
 In an earlier live test, the host sent a returning guest the eroded terrain. I haven't tested whether those changes survive a host save and reload.
 
 ## Build and test
+
+GitHub Actions runs the CPU and site tests on Windows for pull requests and pushes to `main`. It then builds the DirectCompute DLL and packages the mod. Pushing a version tag that matches `mod.toml` (for example, `v0.8.6`) runs the same checks and publishes the ZIP and SHA-256 checksum on GitHub Releases. Run the GPU tests locally on compatible hardware.
 
 You need Visual Studio 2022 or later with the **Desktop development with C++** workload. From the repository root in PowerShell, build the DLL:
 
