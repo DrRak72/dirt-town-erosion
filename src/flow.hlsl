@@ -38,7 +38,7 @@ struct Neighbors { int left, right, up, down, northeast, southwest, southeast; }
 struct Slice {
     int pitch, end;
     float dx, dt, vdt, gdt, gdtn2, fastest, lim, band, pull, n2;
-    uint nudge, hasLoad, lastStep, groupsX;
+    uint nudge, hasLoad, lastStep, initialEnd;
 };
 cbuffer Constants : register(b0) { Slice params; };
 StructuredBuffer<Neighbors> tiles : register(t0);
@@ -53,7 +53,7 @@ RWStructuredBuffer<uint> flags : register(u1);
 #define last params.lastStep
 #define v(k,i) data[(k) * params.pitch + (i)]
 #define KERNEL(name) [numthreads(128,1,1)] void name(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
-#define INDEX int i = 64 + (groupId.x + groupId.y * params.groupsX) * 128 + lane
+#define INDEX int i = 64 + groupId.x * 128 + lane
 #define fmaxf max
 #define fminf min
 #define fabsf abs
@@ -72,5 +72,28 @@ float divide(float a, float b) {
 float sqrtf(float a) {
     float y = sqrt(a);
     return a == 0 ? 0 : mad(mad(-y, y, a), .5f / y, y);
+}
+// Tiles only wake during an advance. A tile added by front expansion
+// never ran start(), so always treat it as awake, including its halo.
+void wake(int i) {
+    InterlockedOr(flags[2 * (params.pitch >> 6) + (i >> 6)], 1u);
+}
+// Only a face at the edge can send water into the neighboring tile.
+// Mark it before momentum reads the next substep's inputs.
+void wetEdge(int i, Neighbors n) {
+    if ((i & 7) == 0) wake(n.left);
+    if ((i & 7) == 7) wake(n.right);
+    if ((i & 56) == 0) wake(n.up);
+    if ((i & 56) == 56) wake(n.down);
+}
+uint snapshot(int i) { return 3 * (params.pitch >> 6) + (i >> 6); }
+bool sleeping(int i) {
+    uint on = flags[2 * (params.pitch >> 6) + (i >> 6)];
+    if (uint(params.end) > params.initialEnd) {
+        Neighbors b = tiles[i >> 6];
+        if (uint(max(i, max(max(b.left, b.right), max(b.up, b.down)))) >= params.initialEnd) on = 1;
+    }
+    if ((i & 63) == 0) flags[snapshot(i)] = on;
+    return on == 0;
 }
 #include "flow.inl"

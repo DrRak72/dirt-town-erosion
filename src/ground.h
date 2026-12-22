@@ -39,6 +39,7 @@ struct Sample {
     uint64_t asked{};  // One bit for each cell that the job wanted to change.
 };
 struct Job {
+    uint64_t changed{};  // Pending columns in row-major write order.
     int block{};
     float change[64]{};
     Relief shape[64]{};

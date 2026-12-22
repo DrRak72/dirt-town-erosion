@@ -95,13 +95,17 @@ void start(uintptr_t site, int player, bool retry = false) {
 #else
         (void)retry;
 #endif
-        session = std::make_unique<Session>(site, player, engine, recipe, savedFolder(), visitSoil, native);
+        session = std::make_unique<Session>(site, player, engine, recipe, savedFolder(), visitSoil, native,
+                                            int(prefs::number(api, modId, "builders", 0, 0, 8)));
+        api->Log(modId, "Original ground: %d builders, %d blocks.", session->builderCount(), session->blockCount());
     } catch (...) {
         session.reset();
         on = false;
         return say("Erosion can't read this ground.");
     }
     readSettings();
+    nextProgress = 0;
+    nextLog = 0;
     say("Erosion on. Reading the original map.");
 }
 
@@ -149,6 +153,55 @@ void selfTest() {
              dug, again ? "yes" : "no", differ, restored);
 }
 
+// MLCard is copied by the loader and expires on its own after the last tick.
+// All percentages describe a measured part of the current stage, not wall time.
+void progress(Session& s, Stage stage) {
+    if (!api->Card) return;
+    char line[112]{}, hint[96]{};
+    const auto show = [&](const char* label, int done, int total, const char* unit) {
+        const int percent = int(100LL * done / std::max(total, 1));
+        std::snprintf(line, sizeof line, "%s   %d%%", label, percent);
+        std::snprintf(hint, sizeof hint, "%d / %d %s", done, total, unit);
+    };
+    if (stage == Stage::Done) {
+        std::snprintf(line, sizeof line, "Off - sending final co-op changes");
+        std::snprintf(hint, sizeof hint, "Stay on this site");
+    } else if (stage == Stage::Unloading || (stage == Stage::Running && s.unloading())) {
+        const auto t = s.report();
+        const bool paused = s.link.limited && !s.link.connected;
+        if (paused) std::snprintf(line, sizeof line, "Off - waiting for co-op connection");
+        else if (stage == Stage::Running) std::snprintf(line, sizeof line, "Stopping - finishing current step");
+        else std::snprintf(line, sizeof line, "Off - %s", t.columns > s.columnsPerSecond() * 5 ?
+                           "settling soil" : "checking final changes");
+        if (stage == Stage::Unloading)
+            std::snprintf(hint, sizeof hint, "%.3f m3 pending   /   ~%.0f columns   /   Stay on this site", t.pending, t.columns);
+        else std::snprintf(hint, sizeof hint, "Stay on this site");
+    } else if (stage == Stage::Rebuilding) {
+        const int done = s.rebuilt.load();
+        if (s.fromCopy) std::snprintf(line, sizeof line, "1/3   Loading cached terrain");
+        else if (done <= s.checks()) show("1/3   Checking map", done, s.checks(), "samples");
+        else if (done == s.blockCount()) std::snprintf(line, sizeof line, "1/3   Saving terrain cache");
+        else show("1/3   Rebuilding terrain", done, s.blockCount(), "blocks");
+    } else if (stage == Stage::Scanning) {
+        if (s.scannedRows() < s.totalRows())
+            show("2/3   Reading water", s.scannedRows(), s.totalRows(), "rows");
+        else if (s.surveyed() < s.surveySize())
+            show("2/3   Surveying terrain", s.surveyed(), s.surveySize(), "blocks");
+        else std::snprintf(line, sizeof line, "2/3   Preparing solver");
+    } else if (stage == Stage::Settling) {
+        const int percent = std::min(100, s.warmed.load() * 100 / Session::warmupSeconds);
+        std::snprintf(line, sizeof line, "3/3   Estimating currents   %d%%", percent);
+        const int backend = s.backend.load();
+        std::snprintf(hint, sizeof hint, "%s   /   %s", backend == 2 ? "DirectCompute" : backend == 1 ? "CUDA" : "CPU",
+                      s.live().native ? "25 cm" : "1 m");
+    } else return;
+    MLCard card{};
+    card.title = "RAK EROSION";
+    card.state = line;
+    card.hint = *hint ? hint : nullptr;
+    api->Card(&card);
+}
+
 void report() {
     auto& s = *session;
     const auto now = GetTickCount64();
@@ -170,7 +223,8 @@ void report() {
                 : s.backend == 2 ? "Erosion is running on DirectCompute at 25 cm." : "Erosion is running on the CPU.");
         nextProgress = stage == Stage::Settling ? now + 5000 : 0;
     }
-    if (stage == Stage::Settling && now >= nextProgress) {
+    if (stage != Stage::Done) progress(s, stage);
+    if (!api->Card && stage == Stage::Settling && now >= nextProgress) {
         char text[96];
         std::snprintf(text, sizeof text, "Estimating currents for erosion. %d%% complete.", s.warmed * 100 / Session::warmupSeconds);
         say(text);
@@ -209,11 +263,22 @@ void report() {
                  s.tickMs / std::max(1, s.ticks), s.worst);
     reportDeposits(s.live());
     if (s.backend == -2) api->Log(modId, "GPU stopped. %s", s.deviceError.c_str());
+#ifdef RAK_EROSION_GPU
     if (s.backend > 0 && (stage == Stage::Settling || stage == Stage::Running))
         api->Log(modId, "25 cm solver %s. GPU budget %d%% (cap %d%%). Frames %.1f ms, baseline %.1f ms. "
                  "Last GPU flow %.1f ms including %.1f ms of pacing.",
                  s.backend == 1 ? "CUDA" : "DirectCompute", s.gpuPercent.load(), renderBudget.cap,
-                 renderBudget.frameMs, renderBudget.baselineMs, s.gpuMs.load(), s.gpuWaitMs.load());
+                 renderBudget.frameMs, renderBudget.baselineMs, t.gpuMs, t.gpuWaitMs);
+    if (s.backend == 2 && t.gpu.slices) {
+        const auto& g = t.gpu;
+        api->Log(modId, "DirectCompute %d steps. GPU timestamps for %d/%d bursts. Setup %.1f ms, compute %.1f ms, longest %.1f ms.",
+                 g.steps, g.valid, g.slices, g.upload, g.compute, g.longest);
+        api->Log(modId, "DirectCompute %d flag readbacks, %.2f MB already resident, %.1f%% dry tiles skipped at batch ends.",
+                 g.reads, double(g.reused) / 1e6, g.sampledTiles ? 100. * g.dryTiles / g.sampledTiles : 0.);
+        api->Log(modId, "Wall time in ms. Prepare %.1f, pack %.1f, submit and wait %.1f, pacing %.1f, download %.1f, stress %.1f, turbulence %.1f.",
+                 g.prepare, g.pack, g.wait, g.sleep, g.download, g.stress, g.turbulence);
+    }
+#endif
     if (auto& l = s.link; l.limited) {
         api->Log(modId, "Co-op: sent %.0f columns a second. Longest queue %d blocks. The game dropped %lld blocks so far.",
                  l.sent / std::max(1., s.ticks * s.stepMs / 1000), l.longest, l.lost);
@@ -258,6 +323,7 @@ void tick(uintptr_t site) {
     if (session && !multiplayer) session->link.limited = false;
     if (session && session->stage == Stage::Done) {
         if (session->link.limited && session->link.pending()) {
+            progress(*session, Stage::Done);
             if (GetTickCount64() >= nextProgress) {
                 say("Waiting for the game to send the last co-op terrain changes. Stay on this site.");
                 nextProgress = GetTickCount64() + 30000;

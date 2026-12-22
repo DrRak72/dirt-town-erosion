@@ -1,5 +1,6 @@
 // Compare one production 25 cm flow interval, including packing, transfers, stress, and turbulence.
 // Pass --quick for a short test or --paced to compare the original CUDA schedule with paced DirectCompute.
+// Use --full to run both production controllers at 100% without the legacy benchmark sleeps.
 // Optional filenames select 25 cm Valley captures. No live game or terrain writes.
 #include "../src/gpu.h"
 #include <bit>
@@ -121,11 +122,12 @@ bool identical(const World& a, const World& b, bool details) {
     return metadata && !changed;
 }
 
+enum class Schedule { Legacy, Paced, Full };
 bool benchmark(Gpu& cuda, Gpu& direct, const char* name, int height, int width, bool nudge, int runs,
-               bool paced, const std::vector<float>& data = {}) {
-    std::atomic<int> percent{FrameBudget::defaultCap};
+               Schedule schedule, const std::vector<float>& data = {}) {
+    std::atomic<int> percent{schedule == Schedule::Full ? 100 : FrameBudget::defaultCap};
     std::atomic<bool> stop{}, unloading{};
-    GpuPacing pace{percent, stop, unloading};
+    GpuPacing cudaPace{percent, stop, unloading}, directPace{percent, stop, unloading};
     Params p = defaults(10000);
     p.dx = .25f;
     std::printf("%s: %d x %d, %.2f m, %d simulated seconds\n", name, height, width, p.dx, p.tick);
@@ -142,14 +144,23 @@ bool benchmark(Gpu& cuda, Gpu& direct, const char* name, int height, int width, 
     for (int k = 0; k <= runs; ++k) {
         // Warm both devices once, alternate which one runs first, and exclude setup and comparison.
         auto run = [&](Gpu& gpu, World& w) {
-            if (!gpu.advance(w, p, nudge, paced && &gpu == &direct ? &pace : nullptr)) check(false, gpu.error());
+            GpuPacing* pace = nullptr;
+            if (&gpu == &direct && schedule != Schedule::Legacy) pace = &directPace;
+            if (&gpu == &cuda && schedule == Schedule::Full) pace = &cudaPace;
+            if (!gpu.advance(w, p, nudge, pace)) check(false, gpu.error());
             check(w.steps > 0 && !w.use.empty() && gpu.lastMs > 0, "No flow simulated");
         };
         if (k & 1) run(cuda, a), run(direct, b);
         else run(direct, b), run(cuda, a);
         std::printf("  %s %d: %lld steps, %zu tiles, CUDA %.3f ms, DirectCompute %.3f ms\n",
                     k ? "pair" : "warmup", k, a.steps, a.use.size(), cuda.lastMs, direct.lastMs);
-        if (paced) std::printf("  DirectCompute budget %d%%, waited %.3f ms\n", percent.load(), direct.waitMs);
+        if (schedule == Schedule::Full) check(!cuda.waitMs && !direct.waitMs, "Unexpected pacing at full budget");
+        if (schedule != Schedule::Legacy) {
+            const auto& g = direct.profile();
+            std::printf("  DirectCompute budget %d%%, waited %.3f ms, GPU %.3f ms (%d/%d bursts), %d readbacks, %.1f%% dry tiles skipped\n",
+                        percent.load(), direct.waitMs, g.compute, g.valid, g.slices, g.reads,
+                        g.sampledTiles ? 100. * g.dryTiles / g.sampledTiles : 0.);
+        }
         match &= identical(a, b, !k || match);
         std::fflush(stdout);
         if (k) ct.push_back(cuda.lastMs), dt.push_back(direct.lastMs);
@@ -170,12 +181,13 @@ int main(int argc, char** argv) {
     if (!direct.open(2)) check(false, direct.error());
     std::printf("CUDA: %s\nDirectCompute: %s\n", cuda.adapter(), direct.adapter());
     const bool quick = argc > 1 && !std::strcmp(argv[1], "--quick");
-    const bool paced = argc > 1 && !std::strcmp(argv[1], "--paced");
-    const int first = quick || paced ? 2 : 1;
-    bool ok = benchmark(cuda, direct, "dry front", 69, 93, false, 1, paced);
-    ok &= benchmark(cuda, direct, "outlet", 69, 93, true, 1, paced);
-    if (!quick && first == argc) ok &= benchmark(cuda, direct, "channel", 512, 512, true, 6, paced);
+    const auto schedule = argc > 1 && !std::strcmp(argv[1], "--full") ? Schedule::Full :
+                          argc > 1 && !std::strcmp(argv[1], "--paced") ? Schedule::Paced : Schedule::Legacy;
+    const int first = quick || schedule != Schedule::Legacy ? 2 : 1;
+    bool ok = benchmark(cuda, direct, "dry front", 69, 93, false, 1, schedule);
+    ok &= benchmark(cuda, direct, "outlet", 69, 93, true, 1, schedule);
+    if (!quick && first == argc) ok &= benchmark(cuda, direct, "channel", 512, 512, true, 6, schedule);
     for (int i = first; i < argc; ++i)
-        ok &= benchmark(cuda, direct, argv[i], rows, cols, true, quick ? 1 : 6, paced, survey(argv[i]));
+        ok &= benchmark(cuda, direct, argv[i], rows, cols, true, quick ? 1 : 6, schedule, survey(argv[i]));
     return ok ? 0 : 1;
 }

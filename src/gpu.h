@@ -1,6 +1,7 @@
 // One physics worker owns the GPU context and both copies of the active blocks.
 #pragma once
 
+namespace erosion { struct GpuPacing; }
 namespace erosion::cuda_flow {
 enum Slot { H, Q, R, S, M, EXPORT_MASS, REM, Z, LIFT, SPEED, MIX, MIXS, SRC, LEVEL, EDGE, PUSHX, PUSHZ, DRAGX, DRAGZ, STIR, ROLLX, ROLLZ, TARGET,
             C, CM, VX, VZ, PX, PZ, KEEP, SQ, SR, MQ, MR, fields };
@@ -11,7 +12,15 @@ struct Slice {
     float dx, dt, vdt, gdt, gdtn2, fastest, lim, band, pull, n2;
     bool nudge, hasLoad;
 };
+struct Profile {
+    // GPU timestamp intervals overlap CPU submission and blocking readback time.
+    double compute{}, upload{}, wait{}, pack{}, download{}, sleep{}, longest{};
+    double prepare{}, stress{}, turbulence{};
+    int valid{}, slices{}, steps{}, reads{};
+    unsigned long long reused{}, dryTiles{}, sampledTiles{};
+};
 struct Pool {
+    Profile stats{};
     void* direct{};
     char adapter[128]{};
     float *data{}, *device{};
@@ -19,6 +28,10 @@ struct Pool {
     unsigned *wet{}, *flags{};
     void *stream{}, *event{};
     int capacity{};
+    // Host input planes mirror the last DirectCompute download. Only the
+    // seven output planes can be modified by the shaders.
+    int mirrored{};
+    unsigned changed{};
     char failure[192] = "GPU is closed";
 
     bool open();
@@ -31,7 +44,7 @@ struct Pool {
 };
 bool directOpen(Pool&);
 bool directReserve(Pool&, int);
-bool directRun(Pool&, Slice, int, int);
+bool directRun(Pool&, Slice, int, int, bool finalBatch, GpuPacing*);
 bool directDownload(Pool&, int);
 void directRelease(Pool&);
 }  // namespace erosion::cuda_flow
@@ -69,6 +82,7 @@ class Gpu {
     const char* adapter() const { return pool.adapter; }
     bool advance(World&, const Params&, bool nudge, GpuPacing* pace = nullptr);
     const char* error() const { return pool.failure; }
+    const cuda_flow::Profile& profile() const { return pool.stats; }
     double lastMs{}, waitMs{};
 };
 
@@ -90,6 +104,10 @@ inline void Gpu::pack(World& w, int resident) {
         for (int j = 0; j < cuda_flow::inputs; ++j)
             std::fill_n(pool.data + j * pitch, 64, j == cuda_flow::Z ? 1e6f : 0.f);
     }
+    const bool reuse = pool.direct && !resident && int(w.use.size()) + 1 <= pool.mirrored;
+    pool.changed = reuse ? 0u : (1u << cuda_flow::inputs) - 1;
+    // A cancelled batch may have changed the device without a download.
+    pool.mirrored = 0;
     int next = std::max(1, resident);
     for (int b = 0; b < int(w.live.size()); ++b)
         if (w.live[b] && !offset[b]) offset[b] = 64 * next++;
@@ -103,13 +121,26 @@ inline void Gpu::pack(World& w, int resident) {
         pool.adj[o / 64] = {get(y, x - 1), get(y, x + 1), get(y - 1, x), get(y + 1, x), get(y - 1, x + 1), get(y + 1, x - 1), get(y + 1, x + 1)};
         if (o / 64 < resident) continue;
         const int i = w.at(y * 8, x * 8);
-        for (int j = 0; j < cuda_flow::TARGET; ++j)
-            for (int r = 0; r < 8; ++r)
-                std::memcpy(pool.data + j * pitch + o + r * 8, w.f[cuda_flow::mapping[j]] + i + r * w.stride, 32);
+        for (int j = 0; j < cuda_flow::TARGET; ++j) {
+            float* dst = pool.data + j * pitch + o;
+            const float* src = w.f[cuda_flow::mapping[j]] + i;
+            // Compare by packed slot, even if the tile order changed. Stop
+            // comparing a plane on the first different bit, including -0.
+            int r = 0;
+            if (!(pool.changed & (1u << j))) {
+                while (r < 8 && !std::memcmp(dst + r * 8, src + r * w.stride, 32)) ++r;
+                if (r == 8) continue;
+                pool.changed |= 1u << j;
+            }
+            for (; r < 8; ++r) std::memcpy(dst + r * 8, src + r * w.stride, 32);
+        }
         for (int r = 0; r < 8; ++r) {
             const int k = i + r * w.stride;
             const V target = _mm256_add_ps(_mm256_load_ps(w.f[SEEN] + k), _mm256_load_ps(w.f[OFFSET] + k));
-            _mm256_storeu_ps(pool.data + cuda_flow::TARGET * pitch + o + r * 8, target);
+            auto* dst = pool.data + cuda_flow::TARGET * pitch + o + r * 8;
+            if (!(pool.changed & (1u << cuda_flow::TARGET)) && !std::memcmp(dst, &target, 32)) continue;
+            pool.changed |= 1u << cuda_flow::TARGET;
+            _mm256_storeu_ps(dst, target);
         }
     }
 }
@@ -131,6 +162,9 @@ inline void Gpu::unpack(World& w) {
 inline bool Gpu::solve(World& w, const Params& p, bool nudge, GpuPacing* pace) {
     const int n = substeps(w, p, float(p.tick));
     const float dt = float(p.tick) / n;
+    pool.stats.steps = n;
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](auto when) { return std::chrono::duration<double, std::milli>(Clock::now() - when).count(); };
     int resident = 0;
     for (int k = 0; k < n;) {
         const int tiles = int(w.use.size()) + 1;
@@ -145,28 +179,38 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge, GpuPacing* pace) {
             // the device, so restart from the original state with more room.
             k = resident = 0;
         }
-        if (resident < tiles) pack(w, resident);
+        if (resident < tiles) {
+            const auto begin = Clock::now();
+            pack(w, resident);
+            pool.stats.pack += elapsed(begin);
+        }
         const cuda_flow::Slice slice{pool.capacity * 64, tiles * 64, p.dx, dt, dt / p.dx, gravity * dt / p.dx,
                                      gravity * dt * p.n2, .45f * p.dx / dt, std::min(p.share, .7f) * p.dx / dt,
                                      p.band, dt / p.pull, p.n2, nudge, w.hasLoad};
         const int count = std::min(8, n - k);
-        // Split submissions, never the physical interval. Only the final wet mask can grow the halo.
-        for (int left = count; left;) {
+        // Expand the front only at eight-step boundaries. DirectCompute
+        // paces submissions within a batch and reads the mask once.
+        if (pace && pace->stop) return false;
+        if (pool.direct) {
+            const auto begin = Clock::now();
+            if (!directRun(pool, slice, resident, count, k + count == n || w.front.empty(), pace)) return false;
+            waitMs = pool.stats.sleep;
+            if (!pace && elapsed(begin) > 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+#ifdef RAK_EROSION_CUDA
+        else for (int left = count; left;) {
             if (pace && pace->stop) return false;
             const int steps = pace ? pace->burst(left) : left;
-            const auto begin = std::chrono::steady_clock::now();
-            if (pool.direct) {
-                if (!directRun(pool, slice, resident, steps)) return false;
-            }
-#ifdef RAK_EROSION_CUDA
-            else if (!pool.run(slice, resident, steps)) return false;
-#endif
+            const auto begin = Clock::now();
+            if (!pool.run(slice, resident, steps)) return false;
             resident = tiles;
             left -= steps;
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            const double ms = elapsed(begin);
             if (pace) waitMs += pace->pause(ms, steps);
-            else if (ms > 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // Original benchmark schedule.
+            else if (ms > 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+#endif
+        resident = tiles;
         k += count;
         if (k < n) expand(w, [&](int b) {
             const int mask = offset[b] / 32;
@@ -174,7 +218,10 @@ inline bool Gpu::solve(World& w, const Params& p, bool nudge, GpuPacing* pace) {
         });
     }
     if (pool.direct) {
+        const auto begin = Clock::now();
         if (!directDownload(pool, resident)) return false;
+        pool.mirrored = resident;
+        pool.stats.download += elapsed(begin);
     }
 #ifdef RAK_EROSION_CUDA
     else if (!pool.download(resident)) return false;
@@ -190,11 +237,19 @@ inline bool Gpu::advance(World& w, const Params& p, bool nudge, GpuPacing* pace)
     waitMs = 0;
     if (!backend()) return false;
     const auto start = std::chrono::steady_clock::now();
+    pool.stats = {};
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto since = [&](auto when) { return std::chrono::duration<double, std::milli>(now() - when).count(); };
     refresh(w, nudge);
     layer(w, p);
+    pool.stats.prepare = since(start);
     if (!w.use.empty() && !solve(w, p, nudge, pace)) return false;
+    const auto beforeStress = now();
     stress(w, p);
+    pool.stats.stress = since(beforeStress);
+    const auto beforeEddies = now();
     turbulence(w, p);
+    pool.stats.turbulence = since(beforeEddies);
     lastMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     w.flowMs += lastMs - waitMs;
     return true;

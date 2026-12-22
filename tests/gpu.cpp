@@ -76,9 +76,15 @@ void adaptiveBudget() {
     CHECK(pace.pause(.25, 1) == 0 && pace.burst(8) == 8 && pace.burst(2) == 2);
     CHECK(pace.pause(20, 1) == 0 && pace.burst(8) == 1);
     percent = 50;
+    CHECK(pace.batchDelay(4, 4, true) == 4);
+    CHECK(pace.batchDelay(4, 16, true) == 0 && pace.debtMs == -8);
+    CHECK(pace.batchDelay(2, 1, false) == 0 && pace.debtMs == -8);
+    CHECK(pace.batchDelay(4, 4, true) == 0 && pace.debtMs == -4);
+    CHECK(pace.batchDelay(4, 4, true) == 0 && pace.debtMs == 0);
     CHECK(pace.pause(4, 1) >= 3);  // Leave at most a fractional millisecond for the next burst.
     percent = 10;
     unload = true;
+    CHECK(pace.batchDelay(20, 1, true) == 0 && pace.debtMs == 0);
     CHECK(pace.pause(20, 1) == 0);
     unload = false;
     stop = true;
@@ -99,6 +105,15 @@ void paced(Gpu& gpu, bool flood) {
     for (int pass = 0; pass < 2; ++pass) {
         CHECK(gpu.advance(original, p, true));
         CHECK(gpu.advance(paced, p, true, &pace));
+        if (gpu.backend() == 2) {
+            const auto& stats = gpu.profile();
+            CHECK(stats.steps > 0 && stats.reads == (stats.steps + 7) / 8);
+            CHECK(stats.valid <= stats.slices && stats.slices >= stats.reads);
+            CHECK(stats.sleep == gpu.waitMs && stats.sleep >= 0 && stats.sleep <= gpu.lastMs);
+            // The first wave reaches the adjacent tiles before the first readback.
+            if (flood && pass == 1) CHECK(stats.dryTiles > 0);
+            if (!flood) CHECK(stats.dryTiles == 0);
+        }
         CHECK(original.live == paced.live && original.use == paced.use && original.front == paced.front);
         CHECK(original.steps == paced.steps && original.dt == paced.dt);
         for (int f = 0; f < COUNT; ++f)
@@ -160,6 +175,85 @@ void compare(Gpu& gpu, float dx, bool flood, bool nudge) {
 }
 }  // namespace
 
+// An unchanged plane can stay on the GPU only when every packed bit
+// matches. Exercise edits in the last tile, equal-size replacements and
+// smaller worlds using the same allocation. Force fresh uploads in control.
+void residency() {
+    Gpu cached;
+    CHECK(cached.open(2));
+    Params p = defaults();
+    p.dx = .25f;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int rows = pass == 2 ? 40 : 64;
+        World a(rows, 64), b(rows, 64);
+        seed(a, false);
+        seed(b, false);
+        Gpu fresh;
+        CHECK(fresh.open(2));
+        for (auto* w : {&a, &b}) {
+            const int i = w->at(rows - 1, 63);
+            w->f[Z][i] += .125f * pass;
+            w->f[SRC][i] = .01f * pass;
+            w->f[SEEN][i] += .5f * pass;
+            w->f[S][i] += .003f * pass;
+            w->f[OUT_REM][i] = pass == 1 ? -0.f : 0.f;
+        }
+        CHECK(cached.advance(a, p, true) && fresh.advance(b, p, true));
+        CHECK(a.live == b.live && a.steps == b.steps && a.dt == b.dt);
+        if (pass) CHECK(cached.profile().reused > 0);
+        for (int f = 0; f < COUNT; ++f)
+            CHECK(!std::memcmp(a.f[f], b.f[f], a.size() * sizeof(float)));
+    }
+}
+
+// Three-cell channels with dry banks, adapted from phiresky's Valley workload.
+void sparse(Gpu& gpu) {
+    Params p = defaults(20);
+    p.dx = .25f;
+    World control(80, 144), paced(80, 144);
+    for (auto* w : {&control, &paced}) {
+        for (int y = 0; y < w->rows; ++y)
+            for (int x = 0; x < w->cols; ++x) {
+                const int i = w->at(y, x), bank = std::abs(x % 24 - 11);
+                const float h = bank <= 1 ? .25f : 0.f;
+                w->f[Z][i] = 9.f - .003f * y + .09f * std::max(0, bank - 1);
+                w->f[H][i] = w->f[SEEN][i] = h;
+                w->f[R][i] = y + 1 < w->rows ? h * .02f : 0;
+                w->f[S][i] = h * .001f;
+                w->f[M][i] = h * .002f;
+            }
+        w->mark();
+        w->prime();
+    }
+    std::atomic<int> percent{20};
+    std::atomic<bool> stop{}, unload{};
+    GpuPacing pace{percent, stop, unload};
+    Gpu reference;
+#ifdef RAK_EROSION_CUDA
+    CHECK(reference.open(1));
+#else
+    CHECK(reference.open(2));
+#endif
+    for (int pass = 0; pass < 2; ++pass) {
+        CHECK(reference.advance(control, p, true));
+        CHECK(gpu.advance(paced, p, true, &pace));
+        const auto& stats = gpu.profile();
+        CHECK(stats.dryTiles > 0 && stats.dryTiles < stats.sampledTiles);
+        if (percent == 100) CHECK(gpu.waitMs == 0);
+        CHECK(control.live == paced.live && control.steps == paced.steps && control.front == paced.front);
+        for (int f = 0; f < COUNT; ++f)
+            CHECK(!std::memcmp(control.f[f], paced.f[f], control.size() * sizeof(float)));
+        for (auto* w : {&control, &paced}) {
+            plan(*w, p);
+            soften(*w, p);
+            commit(*w, p);
+        }
+        for (int f = 0; f < COUNT; ++f)
+            CHECK(!std::memcmp(control.f[f], paced.f[f], control.size() * sizeof(float)));
+        percent = 100;
+    }
+}
+
 void exercise(int backend) {
     World empty(9, 7);
     Gpu gpu;
@@ -178,6 +272,7 @@ void exercise(int backend) {
     compare(gpu, .5f, false, true);
     retry(gpu, backend);
     compare(gpu, 1.f, false, false);
+    if (backend == 2) sparse(gpu);
 }
 
 int main() {
@@ -186,4 +281,5 @@ int main() {
     exercise(1);
 #endif
     exercise(2);
+    residency();
 }

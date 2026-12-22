@@ -60,6 +60,20 @@ struct GpuPacing {
         return std::clamp(steps, 1, remaining);
     }
 
+    // DirectCompute can submit several bursts before one readback. Only
+    // the final measurement settles the batch's timer overshoot.
+    double batchDelay(double workMs, double elapsedMs, bool final) {
+        const int limit = percent;
+        if (limit == 100 || stop || unloading) {
+            debtMs = 0;
+            return 0;
+        }
+        const double due = debtMs + workMs * 100. / limit - elapsedMs;
+        if (due >= 1) return std::min(5., due);
+        if (final) debtMs = std::max(-16., due);
+        return 0;
+    }
+
     double pause(double workMs, int steps) {
         using namespace std::chrono;
         const double sample = workMs / steps;

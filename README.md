@@ -4,7 +4,7 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.8.2 passed the offline tests on an RTX 3080 Ti. It still needs testing in a live game and on AMD and Intel GPUs.
+Version 0.8.3 includes [phiresky's contributions](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing in a live game and on AMD and Intel GPUs.
 
 ## What you need
 
@@ -22,13 +22,17 @@ There's no prebuilt DLL here, so you have to build it first.
 3. Make a `rak_erosion` folder in the `mods` folder next to `dirttown.exe`.
 4. Copy `mod\mod.toml` and `mod\rak_erosion.dll` into it.
 
-If you're upgrading, replace both files. The automatic GPU budget needs the new frame event in `mod.toml`.
+If you're upgrading, replace both files. The mod uses `mod.toml` to receive frame events and show the GPU budget and builder settings.
 
 ## Start and stop it
 
 Load a site and press **Control+F1**. Erosion starts off on every site, so you have to do this each time.
 
 The first time on a map, the mod rebuilds the map's original ground in the background. On Valley that can take several minutes. It saves a copy in `mod_configs\rak_erosion` (about 14 MB for Valley) so later visits load faster. Then it reads the water and estimates the currents. That can take a few more minutes on a large map.
+
+The progress card shows which stage is running and how much of that stage has finished. The mod checks up to 16 sample blocks in parallel before it reuses a saved copy. You can keep your existing terrain cache.
+
+If the game slows down while rebuilding the map, lower `builders` in Mod Settings or `mod_configs\rak_erosion.ini`. The default, 0, chooses up to eight background workers automatically. Set it to 1 through 8 to limit the number of workers. The setting takes effect the next time you start erosion.
 
 Press **Control+F1** again to stop, then **stay on the site until the mod says it has finished**. It writes the largest changes first and waits for its co-op queue to drain. If you leave early, you lose whatever it hasn't written. The game saves the changes that did reach the ground. If you change your mind while it's settling, press the key again to resume.
 
@@ -40,7 +44,11 @@ The 25 cm solver adjusts to your frame rate automatically. The `gpu budget` sett
 
 The mod measures how long the game takes to draw a frame before GPU flow starts. If it hasn't measured enough frames yet, it aims for 30 fps. It starts at 40% or your limit, whichever is lower. Every half second it checks the frame rate, backs off when frames slow down, and works back up to your limit as they recover.
 
-At 60%, the worker aims to spend at most 60% of each work and pause cycle submitting GPU work and waiting for it to finish. It leaves the rest for rendering. Your GPU's total usage can be higher. If you need more room for rendering, lower the limit. Erosion can take longer, but the grid stays at 25 cm. Look in `mods/modloader.log` for the current budget, frame times, and how much time the worker spent pausing.
+At 60%, the worker aims to spend at most 60% of each work and pause cycle on GPU work. This limit applies to erosion alone. If you need more room for rendering, lower the limit. Erosion can take longer, but the grid stays at 25 cm. Even a limit of 100 lets the controller back off when frames slow down.
+
+DirectCompute reuses unchanged inputs and skips empty 8 by 8 tiles. Water reaching a tile boundary wakes its neighbor before the next substep. The worker submits short bursts and reads the flood boundary once per batch of up to eight substeps. It uses GPU timestamps to adjust the pauses. When timestamps are unavailable, it uses elapsed time.
+
+Look in `mods/modloader.log` for the budget, frame times, and time spent pausing. DirectCompute also logs how many bursts returned valid timestamps, how much data stayed on the GPU, and the percentage of tiles skipped at batch ends. GPU work overlaps the worker's wait time, so don't add the two timings.
 
 ### Speed
 
@@ -142,7 +150,9 @@ To build it and run the tests:
 
 The build compiles the DirectCompute shaders with `fxc` from the Windows SDK. If you have the CUDA toolkit, the build finds it through `CUDA_PATH`, adds the CUDA solver for `sm_86`, and links the static runtime. Set `EROSION_DIRECT_ONLY=1` to leave out CUDA, or `EROSION_CPU=1` to leave out both GPU solvers. It all ends up in the DLL, so players don't need a shader compiler or a CUDA installation.
 
-The GPU tests need a compatible GPU and driver. They run each GPU solver in the build and compare it with the CPU, including flood expansion and recovery after a simulated failure. The other tests cover:
+The GPU tests need a compatible GPU and driver. They run each GPU solver in the build and compare it with the CPU, including flood expansion and recovery after a simulated failure. The DirectCompute tests also check buffer reuse across site changes and narrow channels with dry banks. The site tests check parallel terrain generation, cache reuse and invalidation, and progress during startup and shutdown.
+
+Other tests cover the following cases.
 
 - A dam break in four directions, flow along five bearings, momentum transport, and plume width at six angles.
 - Sediment conservation, grain sorting, settling rates, saturation and drainage, downhill transport, gravity in still water, protected wedges, and thin or mixed deposits.
@@ -160,7 +170,7 @@ If your computer can run both GPU solvers, you can time them against each other:
 
 This runs the same 512 by 512 channel through CUDA and DirectCompute for seven 2-second intervals and alternates which one goes first. The first interval is a warmup, and the result is the median of the other six. The time includes transfers, tile preparation, flow, stress, and turbulence, but not rendering or terrain writes. It fails if any bit of the two results differs. A match on one GPU doesn't guarantee the same rounding on other drivers. To use recordings of Valley instead of the channel, add one or two absolute paths. The file format is in `tests/compare.cpp`.
 
-Run `.\build.bat compare --paced` to compare the original CUDA schedule with DirectCompute at the default budget cap. You can add the same recording paths after `--paced`.
+Use `.\build.bat compare --full` for a timing comparison with both workers at 100% and no benchmark pauses. The default benchmark retains the original pauses for comparisons with earlier versions. Use `.\build.bat compare --paced` to check that DirectCompute at the default cap matches the original CUDA schedule. You can add the same recording paths after either option.
 
 To check it in the real game, add `self test = 1` to `mod_configs\rak_erosion.ini`. Erosion then starts 10 seconds into each solo site. When the original ground is ready, the mod logs how it compares with the live ground, digs a test patch, checks that the rebuild ignores the dig, and restores the patch. Remove the line when you're done.
 
