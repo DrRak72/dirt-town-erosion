@@ -1408,17 +1408,22 @@ void refusals(Water& water) {
 
 int main(int count, char** words) {
     if (count < 2) {
-        // Run the sites in parallel and print their output in order.
-        std::vector<FILE*> runs;
-        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet", "native", "startup", "diagnostic", "reload"})
-            runs.push_back(_popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r"));
-        bool good = true;
-        for (FILE* f : runs) {
+        const auto start = [&](const char* mode) {
+            return _popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r");
+        };
+        const auto finish = [](FILE* f) {
             CHECK(f);
             char line[1024];
             while (std::fgets(line, sizeof line, f)) std::fputs(line, stdout);
-            good &= _pclose(f) == 0;
-        }
+            return _pclose(f) == 0;
+        };
+        // These fixtures wait for low-priority builders. Running the simulations
+        // alongside them can starve the builders past their 10 s deadline on CI.
+        bool good = finish(start("native"));
+        std::vector<FILE*> runs;
+        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet", "startup", "diagnostic", "reload"})
+            runs.push_back(start(mode));
+        for (FILE* f : runs) good &= finish(f);
         std::puts(good ? "site: passed" : "site: FAILED");
         return !good;
     }
