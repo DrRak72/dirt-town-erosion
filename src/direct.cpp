@@ -43,7 +43,7 @@ struct Direct {
     ComPtr<ID3D11Buffer> constants;
     TileBuffers tiles;
     using Clock = std::chrono::steady_clock;
-    ComPtr<ID3D11Query> disjoint, stamp[17];
+    ComPtr<ID3D11Query> disjoint, stamp[33];
     bool timing{};
     double stepMs = 6.0;
     int lastCells{}, initialEnd{};
@@ -60,14 +60,14 @@ struct Direct {
         context->Begin(disjoint.Get());
         context->End(stamp[0].Get());
     }
-    // One disjoint interval around up to eight submissions. Each burst
+    // One disjoint interval around up to sixteen submissions. Each burst
     // has its own pair of timestamps so pacing gaps are never timed as work.
     double measure(Profile& stats, int bursts, double fallback) {
         stats.slices += bursts;
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock{};
         if (!timing || context->GetData(disjoint.Get(), &clock, sizeof clock, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
             clock.Disjoint || !clock.Frequency) return fallback;
-        UINT64 t[17]{};
+        UINT64 t[33]{};
         for (int i = 0; i <= 2 * bursts; ++i) {
             if (context->GetData(stamp[i].Get(), &t[i], sizeof t[i], D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
                 (i && t[i] < t[i - 1])) return fallback;
@@ -273,7 +273,10 @@ bool directRun(Pool& pool, Slice p, int resident, int steps, bool finalBatch, Gp
         d.stepMs = std::clamp(d.stepMs * p.end / previous, .03, 20.);
         d.lastCells = p.end;
     }
-    const int burst = !pacing || pacing->percent == 100 ? steps : int(std::clamp(4. / d.stepMs, 1., 8.));
+    // One batch holds up to eight substeps. When paced, submit each
+    // substep in two parts with one timestamp pair per submission.
+    const bool split = pacing && pacing->percent < 100;
+    const int burst = split ? 1 : steps;
     // Pace to a cumulative deadline. At readback, correct the estimate with
     // GPU timestamps. Time already spent submitting, waiting or sleeping counts.
     const auto pace = [&](double work, bool final) {
@@ -295,6 +298,19 @@ bool directRun(Pool& pool, Slice p, int resident, int steps, bool finalBatch, Gp
         dispatch(d.momentum);
         dispatch(d.friction);
         dispatch(d.budget);
+        if (split) {
+            ++bursts;
+            if (d.timing) ctx->End(d.stamp[2 * bursts].Get());
+            ctx->Flush();
+            // The first three passes took about half the time on the 780M.
+            // Settle actual GPU time at the existing readback boundary.
+            pace((k + .48) * d.stepMs, false);
+            if (pacing->stop) {
+                if (d.timing) ctx->End(d.disjoint.Get());
+                return false;
+            }
+            if (d.timing) ctx->End(d.stamp[2 * bursts + 1].Get());
+        }
         dispatch(d.flux);
         if (p.hasLoad) dispatch(d.diagonal);
         if (k && k + 1 == steps) {
