@@ -11,11 +11,13 @@ Version 0.8.7 reduces the work to inspect terrain and record edits. It keeps the
 - Dirt Town, Steam build `27535554` (game ID `8bc760ee0dcf`). The mod stays inactive on any other build.
 - [Dirt Town Mod Loader](https://github.com/veilednet/DirtTownModLoader/releases) 4.1.0 or later, which supports that build. I developed the mod on 4.0.6 with a patch for the build and haven't tested it on 4.1.
 - A CPU with AVX2.
-- Optional: a GPU for the 25 cm solver. It needs Direct3D 11 (feature level 11.0) and double precision. Without one you get the 1 m CPU solver. If you build with the CUDA toolkit, NVIDIA cards from the RTX 30 series or later use CUDA instead.
+- An optional GPU for the 25 cm solver. DirectCompute needs Direct3D 11 (feature level 11.0) and double precision. The CUDA build tries CUDA first, then DirectCompute. Both builds can fall back to the 1 m CPU solver.
 
 ## Install
 
-1. Download the **RakErosion** ZIP ending in `-win64.zip` from [GitHub Releases](https://github.com/DrRak72/dirt-town-erosion/releases). This build includes DirectCompute and CPU fallback. For CUDA, [build from source](#build-and-test).
+1. Download **one** ZIP from [GitHub Releases](https://github.com/DrRak72/dirt-town-erosion/releases).
+   - For **NVIDIA GeForce RTX 30 series or newer**, choose `RakErosion-v<version>-cuda-win64.zip`. You need a compatible NVIDIA driver. The DLL includes the CUDA runtime, so you can skip installing the toolkit.
+   - For **AMD, Intel, or other GPUs**, choose `RakErosion-v<version>-win64.zip` for DirectCompute.
 2. Close the game and back up your save.
 3. Extract the ZIP into the `mods` folder next to `dirttown.exe`. Check that `mods\rak_erosion` contains `mod.toml` and `rak_erosion.dll`.
 
@@ -159,7 +161,7 @@ In an earlier live test, the host sent a returning guest the eroded terrain. I h
 
 ## Build and test
 
-GitHub Actions runs the CPU and site tests on Windows for pull requests and pushes to `main`. It then builds the DirectCompute DLL and packages the mod. Pushing a version tag that matches `mod.toml` (for example, `v0.8.6`) runs the same checks and publishes the ZIP and SHA-256 checksum on GitHub Releases. Run the GPU tests locally on compatible hardware.
+GitHub Actions runs the CPU and site tests on Windows for pull requests and pushes to `main`. It packages the DirectCompute build, then adds CUDA using the compiler, headers, and static runtime from [NVIDIA's CUDA 12.9.0 archives](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.0.json). Pushing a version tag that matches `mod.toml` runs the same checks and publishes both ZIPs and their SHA-256 checksums on GitHub Releases. Run the GPU tests locally on compatible hardware.
 
 You need Visual Studio 2022 or later with the **Desktop development with C++** workload. From the repository root in PowerShell, build the DLL:
 
@@ -270,3 +272,5 @@ These are approximate rules for a height field, and the mod speeds up bed change
 ## License
 
 RakErosion is under the [MIT license](LICENSE). The headers in `third_party/veil-sdk` are from [Dirt Town Mod Loader](https://github.com/veilednet/DirtTownModLoader) and have their own MIT license in that folder.
+
+The CUDA ZIP includes NVIDIA's statically linked runtime under the [CUDA Toolkit license](https://docs.nvidia.com/cuda/archive/12.9.0/eula/index.html). See `LICENSE-CUDA.txt` in that ZIP.
