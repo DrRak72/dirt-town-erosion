@@ -1421,9 +1421,10 @@ int main(int count, char** words) {
         };
         // These fixtures wait for low-priority builders. Running the simulations
         // alongside them can starve the builders past their 10 s deadline on CI.
-        bool good = finish(start("native"));
+        bool good = true;
+        for (const char* mode : {"native", "startup", "reload"}) good &= finish(start(mode));
         std::vector<FILE*> runs;
-        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet", "startup", "diagnostic", "reload"})
+        for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet", "diagnostic"})
             runs.push_back(start(mode));
         for (FILE* f : runs) good &= finish(f);
         std::puts(good ? "site: passed" : "site: FAILED");
