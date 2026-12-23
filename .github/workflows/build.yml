@@ -29,8 +29,16 @@ jobs:
         env:
           EROSION_DIRECT_ONLY: '1'
         run: call build.bat
-      - name: Package the mod and verify its version
+      - name: Package DirectCompute and verify the version
         run: python .github/package.py
+      - name: Install the pinned CUDA build tools in runner storage
+        shell: pwsh
+        run: ./.github/cuda.ps1
+      - name: Build with CUDA, DirectCompute, and CPU fallback
+        shell: cmd
+        run: call build.bat
+      - name: Verify and package the CUDA build
+        run: python .github/package.py --cuda
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: RakErosion-win64
@@ -55,5 +63,5 @@ jobs:
           sha256sum --check *.sha256
           gh release create "$GITHUB_REF_NAME" *.zip *.sha256 \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "RakErosion $GITHUB_REF_NAME" \
-            --notes 'Back up your save and close Dirt Town. Install Dirt Town Mod Loader, then extract the RakErosion ZIP into the game’s mods folder. Press Ctrl+F1 on a site to toggle erosion. This Windows x64 build includes 25 cm DirectCompute and CPU fallback. See the README for requirements and settings.' \
+            --notes 'Choose one Windows x64 ZIP. For GeForce RTX 30 series or newer, use the CUDA ZIP with a compatible NVIDIA driver. The CUDA runtime is included. For AMD, Intel, or other GPUs, use the standard ZIP. Both include 25 cm DirectCompute and CPU fallback. Back up your save and close Dirt Town. Install Dirt Town Mod Loader, then extract the RakErosion ZIP into the game’s mods folder. Press Ctrl+F1 on a site to toggle erosion. See the README for requirements and settings.' \
             --generate-notes
