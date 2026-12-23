@@ -251,7 +251,7 @@ bool directRun(Pool& pool, Slice p, int resident, int steps, bool finalBatch, Gp
         const D3D11_BOX box{0, 0, 0, UINT(tiles * sizeof(Neighbors)), 1, 1};
         ctx->UpdateSubresource(b.links.Get(), 0, &box, pool.adj, 0, 0);
     }
-    const UINT groups = (p.end - 64 + 127) / 128;
+    const UINT groups = (p.end - 64 + 63) / 64;
     // 2 requests the nonfinite check alone. No flood mask is needed
     // on the last batch or when there are no front tiles to expand.
     const UINT check = finalBatch ? 2 : 1;

@@ -52,8 +52,8 @@ RWStructuredBuffer<uint> flags : register(u1);
 #define TILES tiles
 #define last params.lastStep
 #define v(k,i) data[(k) * params.pitch + (i)]
-#define KERNEL(name) [numthreads(128,1,1)] void name(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
-#define INDEX int i = 64 + groupId.x * 128 + lane
+#define KERNEL(name) [numthreads(64,1,1)] void name(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
+#define INDEX int i = 64 + groupId.x * 64 + lane
 #define fmaxf max
 #define fminf min
 #define fabsf abs
@@ -73,10 +73,11 @@ float sqrtf(float a) {
     float y = sqrt(a);
     return a == 0 ? 0 : mad(mad(-y, y, a), .5f / y, y);
 }
+static const uint tileAwake = 1u, tileBoundary = 2u, tileRoll = 4u;
 // Tiles only wake during an advance. A tile added by front expansion
 // never ran start(), so always treat it as awake, including its halo.
 void wake(int i) {
-    InterlockedOr(flags[2 * (params.pitch >> 6) + (i >> 6)], 1u);
+    InterlockedOr(flags[2 * (params.pitch >> 6) + (i >> 6)], tileAwake);
 }
 // Only a face at the edge can send water into the neighboring tile.
 // Mark it before momentum reads the next substep's inputs.
@@ -91,8 +92,9 @@ bool sleeping(int i) {
     uint on = flags[2 * (params.pitch >> 6) + (i >> 6)];
     if (uint(params.end) > params.initialEnd) {
         Neighbors b = tiles[i >> 6];
-        if (uint(max(i, max(max(b.left, b.right), max(b.up, b.down)))) >= params.initialEnd) on = 1;
+        if (uint(max(i, max(max(b.left, b.right), max(b.up, b.down)))) >= params.initialEnd) on = tileAwake | tileBoundary | tileRoll;
     }
+    if (!(on & tileAwake)) on = 0;
     if ((i & 63) == 0) flags[snapshot(i)] = on;
     return on == 0;
 }
