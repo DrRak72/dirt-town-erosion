@@ -40,11 +40,18 @@ inline void velocities(World& w, V fastest) {
             }
 }
 
+// How much of a step in the bed belongs to a slope: as much as the bed also falls just upstream. From 35 degrees on,
+// the slope turns into a wall and the water falls instead.
+inline V chute(V step, V upstream, float dx) {
+    const V fall = _mm256_and_ps(_mm256_max_ps(set(0), _mm256_min_ps(step, upstream)), _mm256_cmp_ps(upstream, set(1e5f), _CMP_LT_OQ));
+    return _mm256_mul_ps(fall, _mm256_min_ps(set(1), _mm256_max_ps(set(0), _mm256_mul_ps(_mm256_sub_ps(set(1.3f * dx), fall), set(1 / (.6f * dx))))));
+}
+
 // Upwind momentum advection on a staggered grid (MCS-2d, equations 15 to 19).
 // Each face controls half of each adjacent cell. The halves in the mean
 // depth and the incoming discharges cancel. A uniform velocity stays uniform.
-inline void momentum(World& w, int by, V step, V gdt, V fastest) {
-    const int st = w.stride;
+inline void momentum(World& w, int by, V step, V gdt, V fastest, float dx) {
+    const int st = w.stride, last = w.br * 8 - 1;
     const float *h = w.f[HE], *z = w.f[ZE], *lift = w.f[LIFT], *stir = w.f[STIR];
     const V zero = set(0);
     for (int y = by * 8; y < by * 8 + 8; ++y)
@@ -80,11 +87,19 @@ inline void momentum(World& w, int by, V step, V gdt, V fastest) {
                 // Even a thin film can only replace all of its momentum once per step.
                 const V depth = _mm256_max_ps(_mm256_max_ps(set(.004f), _mm256_mul_ps(incoming, step)), _mm256_add_ps(left, right));
                 const V speed = _mm256_fmadd_ps(_mm256_div_ps(step, depth), net, here);
-                // At a free fall the jet accelerates vertically past the brink.
-                // Include the full pressure head in deep pools fed by springs.
+                // At a free fall the jet accelerates vertically past the brink, so at most its own depth
+                // drives it across. Include the full pressure head in deep pools fed by springs.
                 const V head = _mm256_add_ps(_mm256_sub_ps(left, right), _mm256_sub_ps(za, zb));
                 const V other = _mm256_add_ps(right, _mm256_loadu_ps(lift + i + d));
-                const V drop = _mm256_max_ps(_mm256_sub_ps(zero, other), _mm256_min_ps(full, head));
+                V most = full, least = _mm256_sub_ps(zero, other);
+                if (const V tall = any(_mm256_cmp_ps(head, most, _CMP_GT_OQ), _mm256_cmp_ps(head, least, _CMP_LT_OQ)); !none(tall)) {
+                    // On a slope the bed already falls as much upstream of this face. Water runs down that part
+                    // of the step, however thin it is.
+                    const V before = _mm256_loadu_ps(z + i - d), after = _mm256_loadu_ps(z + i + (d == st && y == last ? d : 2 * d));
+                    most = _mm256_add_ps(most, chute(_mm256_sub_ps(za, zb), _mm256_sub_ps(before, za), dx));
+                    least = _mm256_sub_ps(least, chute(_mm256_sub_ps(zb, za), _mm256_sub_ps(after, zb), dx));
+                }
+                const V drop = _mm256_max_ps(least, _mm256_min_ps(most, head));
                 const V next = _mm256_fmadd_ps(gdt, _mm256_add_ps(drop, _mm256_load_ps(push + i)), speed);
                 const V wet = _mm256_cmp_ps(upstreamDepth(left, right, za, zb, next), set(.002f), _CMP_GE_OQ);
                 const V bounded = _mm256_min_ps(fastest, _mm256_max_ps(_mm256_sub_ps(zero, fastest), next));
@@ -445,9 +460,9 @@ inline void flow(World& w, const Params& p, float seconds, bool nudge) {
         if (k && k % 8 == 0) expand(w);
         // Predict one block row ahead, before its neighboring velocities
         // change. Apply drag here and update water one block row behind.
-        momentum(w, 0, vdt, gdt, fastest);
+        momentum(w, 0, vdt, gdt, fastest, p.dx);
         for (int by = 0; by <= w.br; by++) {
-            if (by + 1 < w.br) momentum(w, by + 1, vdt, gdt, fastest);
+            if (by + 1 < w.br) momentum(w, by + 1, vdt, gdt, fastest, p.dx);
             if (by < w.br)
                 for (int y = by * 8; y < by * 8 + 8; y++)
                     for (int u = w.rowStart[by]; u < w.rowStart[by + 1]; u++) {

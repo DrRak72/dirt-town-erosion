@@ -4,7 +4,7 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.8.8 keeps a muddy plume narrow whichever way the river runs. In tests of shallow water at 22.5 degrees to the grid, 0.8.7 made the plume 10% too wide on the 25 cm grid and 17% on the 1 m grid. Both are now within 1%. Everything else works as it did in [0.8.7](https://github.com/DrRak72/dirt-town-erosion/releases/tag/v0.8.7). Thanks to [phiresky](https://github.com/DrRak72/dirt-town-erosion/pull/1) for improvements to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing on AMD and Intel GPUs.
+Version 0.8.8 keeps a muddy plume narrow whichever way the river runs. In tests of shallow water at 22.5 degrees to the grid, 0.8.7 made the plume 10% too wide on the 25 cm grid and 17% on the 1 m grid. Both are now within 1%. Thin water on a steep slope also runs at the right depth and pulls on the bed with its full force. In 0.8.7, a 5 cm stream on a 1:5 slope ran 38% too deep on the 1 m grid, with less than half of the force. Everything else works as it did in [0.8.7](https://github.com/DrRak72/dirt-town-erosion/releases/tag/v0.8.7). Thanks to [phiresky](https://github.com/DrRak72/dirt-town-erosion/pull/1) for improvements to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing on AMD and Intel GPUs.
 
 ## What you need
 
@@ -182,10 +182,11 @@ A test runs again only after something it uses has changed. To run one test, nam
 
 The build compiles the DirectCompute shaders with `fxc` from the Windows SDK. If you have the CUDA toolkit, the build finds it through `CUDA_PATH`, adds the CUDA solver for `sm_86`, and links the static runtime. Set `EROSION_DIRECT_ONLY=1` to leave out CUDA, or `EROSION_CPU=1` to leave out both GPU solvers. It all ends up in the DLL, so players don't need a shader compiler or a CUDA installation.
 
-The GPU tests need a compatible GPU and driver. They run each GPU solver in the build and compare it with the CPU, including flood expansion and recovery after a simulated failure. Shallow water crosses the grid at eight bearings in one of these tests. The DirectCompute tests also check buffer reuse across site changes and narrow channels with dry banks. The site tests check parallel terrain generation, cache reuse and invalidation, and progress during startup and shutdown.
+The GPU tests need a compatible GPU and driver. They run each GPU solver in the build and compare it with the CPU, including flood expansion and recovery after a simulated failure. Shallow water crosses the grid at eight bearings in two of these tests, once on a gentle slope and once on a steep one. The DirectCompute tests also check buffer reuse across site changes and narrow channels with dry banks. The site tests check parallel terrain generation, cache reuse and invalidation, and progress during startup and shutdown.
 
 Other tests cover the following cases.
 
+- Thin streams on slopes of up to 1:2 in four directions. Their depth and force must match Manning's equation.
 - A dam break in four directions, flow along five bearings, momentum transport, and plume width at 13 angles.
 - A plume with sharp edges, which must never get muddier than it started.
 - A dam break onto a dry, rough bed. Its front must land close to that of a separate, finer solver.
@@ -224,7 +225,7 @@ With `gpu = 0`, the mod uses the 1 m CPU solver. Set it before you start erosion
 
 ### Flow
 
-The game supplies a depth survey every 2 game seconds. In deep water, the solver moves the upper 4 m and counts the whole water column in the pressure head. Currents carry momentum around turns on a [staggered grid](https://www.mdpi.com/2311-5521/5/3/149). Manning friction uses both velocity components, so rotating a straight river doesn't change the drag. When water breaks onto a dry bed, friction sets the speed of the front. In a test with 1 m of water, the front lands within 2 m of a separate, finer solver after 16 seconds.
+The game supplies a depth survey every 2 game seconds. In deep water, the solver moves the upper 4 m and counts the whole water column in the pressure head. Currents carry momentum around turns on a [staggered grid](https://www.mdpi.com/2311-5521/5/3/149). Manning friction uses both velocity components, so rotating a straight river doesn't change the drag. At a drop, only the water's own depth pushes it over the edge. On a slope, the full fall of the bed drives it, even where [each step between cells is taller than the water is deep](https://arxiv.org/abs/1206.4986). When water breaks onto a dry bed, friction sets the speed of the front. In a test with 1 m of water, the front lands within 2 m of a separate, finer solver after 16 seconds.
 
 ### Erosion and settling
 

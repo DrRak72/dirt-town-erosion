@@ -58,6 +58,12 @@ KERNEL(start) {
     v(C, i) = full > 1e-5f ? divide(v(S, i) * v(SPEED, i), full) : 0;
     v(CM, i) = full > 1e-5f ? divide(v(M, i), full) : 0;
 }
+// The part of a step in the bed that belongs to a slope. See `chute` in physics.h.
+FLOW float chute(VIEW float step, float before) {
+    if (before >= 1e5f) return 0;
+    const float fall = fmaxf(0.f, fminf(step, before));
+    return fall * fminf(1.f, fmaxf(0.f, divide(1.3f * PARAM.dx - fall, .6f * PARAM.dx)));
+}
 FLOW float advect(VIEW int i, int back, int ahead, int lo, int hi, int corner, int farCell, int q, int transverse, int u, int forceSlot) {
     const float here = v(u, i), flux = v(q, i);
     const float from = fmaxf(0.f, v(q, back) + flux), to = -fminf(0.f, flux + v(q, ahead));
@@ -72,7 +78,15 @@ FLOW float advect(VIEW int i, int back, int ahead, int lo, int hi, int corner, i
     const float a = v(H, i), b = v(H, ahead), za = v(Z, i), zb = v(Z, ahead);
     const float depth = fmaxf(fmaxf(.004f, incoming * PARAM.vdt), a + b);
     const float speed = __fmaf_rn(divide(PARAM.vdt, depth), net, here);
-    const float head = (a - b) + (za - zb), drop = fmaxf(-(b + v(LIFT, ahead)), fminf(a + v(LIFT, i), head));
+    const float head = (a - b) + (za - zb);
+    float most = a + v(LIFT, i), least = -(b + v(LIFT, ahead));
+    if (head > most)
+        most += chute(ARG za - zb, v(Z, back) - za);
+    else if (head < least && zb < 1e5f) {
+        const Neighbors past = neighbors(ARG ahead);
+        least -= chute(ARG zb - za, v(Z, u == VX ? past.right : past.down) - zb);
+    }
+    const float drop = fmaxf(least, fminf(most, head));
     const float next = __fmaf_rn(PARAM.gdt, drop + v(forceSlot, i), speed);
     return upstream(a, b, za, zb, next) >= .002f ? limited(next, PARAM.fastest) : 0;
 }

@@ -63,6 +63,40 @@ void uniformFlow() {
     }
 }
 
+// A thin stream down a steep slope, where each step in the bed is taller
+// than the water is deep. It must still run at Manning's normal depth.
+// Capping its pull at that depth left it too deep, with too little force.
+void steepStream() {
+    Params p = defaults();
+    const float discharge = .1f, n = std::sqrt(p.n2);
+    for (float dx : {1.f, .25f})
+        for (float slope : {.05f, .2f, .5f})
+            for (int way = 0; way < 4; ++way) {
+                p.dx = dx;
+                const int length = int(48 / dx) / 8 * 8;
+                const bool across = way & 1, back = way & 2;
+                const float normal = std::pow(n * discharge / std::sqrt(slope), .6f), force = density * gravity * normal * slope;
+                World w(across ? length : 8, across ? 8 : length);
+                for (int y = 0; y < w.rows; ++y)
+                    for (int x = 0; x < w.cols; ++x) {
+                        const int i = w.at(y, x), along = across ? y : x, k = back ? length - 1 - along : along;
+                        w.f[Z][i] = 100 - slope * dx * k;
+                        w.f[H][i] = normal;
+                        if (along + 1 < length) w.f[across ? R : Q][i] = back ? -discharge : discharge;
+                        if (!k) w.f[SRC][i] = discharge / dx;
+                        if (k == length - 1) w.f[EDGE][i] = slope;
+                    }
+                w.mark();
+                w.prime();
+                refresh(w, false);
+                for (int t = 0; t < 60; t += p.tick) advance(w, p, false);
+                const int middle = across ? w.at(length / 2, 4) : w.at(4, length / 2);
+                const float depth = w.f[H][middle] / normal, tau = w.f[TAU][middle] / force;
+                if (!way) std::printf("  steep stream %.2f m cells, slope %.2f, %.3f of the exact depth, %.3f of the exact force\n", dx, slope, depth, tau);
+                CHECK(std::abs(depth - 1) < .02f && std::abs(tau - 1) < .03f);
+            }
+}
+
 void fastFlow() {
     // Bed force follows the square of the speed, with no ceiling short of the
     // bound on turbulence. Clay that holds 16 Pa must feel a 3 m/s current.
@@ -1122,6 +1156,7 @@ int main() {
     slopeFailure();
     unsupportedSoil();
     uniformFlow();
+    steepStream();
     fastFlow();
     rotatingPlume();
     sharpPlume();
