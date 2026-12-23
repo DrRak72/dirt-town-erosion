@@ -416,6 +416,7 @@ class Session {
         }
     }
     friend void testNativeWrites();
+    friend void testQueuedDeposits(bool native);
     void write(double seconds) {
         if (jobHead == doing.size()) {
             doing.clear();
@@ -454,13 +455,20 @@ class Session {
             while (job.changed && may()) {
                 const int cellHead = std::countr_zero(job.changed);
                 job.changed &= job.changed - 1;
-                const float want = job.change[cellHead];
+                float want = job.change[cellHead];
+                auto& shape = job.shape[cellHead];
+                // A stop can arrive halfway through a running job. Limit each remaining
+                // deposit here so the worker can schedule the balance from the reply.
+                if (want > 0 && (unloadWanted || stage == Stage::Unloading)) {
+                    want = std::min(want, Relief::lift);
+                    shape.limit = std::min(shape.limit, Relief::maxRise);
+                }
                 answer.asked |= uint64_t(1) << cellHead;
                 const int r = row + cellHead / 8, c = col + cellHead % 8;
                 int written = 0;
                 uint32_t column[16];
                 bool lostContact = false;
-                const float made = ground.change(r, c, want, job.shape[cellHead], column, written, &lostContact);
+                const float made = ground.change(r, c, want, shape, column, written, &lostContact);
                 if (written && stage == Stage::Running && !unloadWanted) {
                     columnsWritten += written;
                     if (firstWrite) ++writingTicks, firstWrite = false;

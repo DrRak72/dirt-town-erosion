@@ -16,6 +16,7 @@ struct Relief {
     // A tall deposit can slump into the neighboring block before its turn.
     // Add at most 15 cm across a 25 cm column. Leave some room to shape the bed.
     static constexpr float lift = .12f;
+    static constexpr float maxRise = .15f;
     // With a single writable column, a 12 cm mean lift needs up to
     // 16 passes at the column limit. Failed edits close the slot sooner.
     static constexpr int lastPasses = 16;
@@ -44,7 +45,7 @@ struct Relief {
 
     // Use the planned bed, independent of the order in which the game can accept writes.
     void sample(const World& w, int i, bool settling = false, bool native = false) {
-        limit = settling ? .15f : INFINITY;
+        limit = settling ? maxRise : INFINITY;
         const auto change = [&](int j) {
             return settling ? std::min(w.planned(j), lift) : w.planned(j);
         };

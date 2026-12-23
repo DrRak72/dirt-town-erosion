@@ -1163,6 +1163,68 @@ void testNativeWrites() {
     std::puts("native writes preserved the partial job, bank contact, refused fill and exact volumes");
 }
 
+// Stop with a whole job queued at 1 m or a partially written job at 25 cm.
+void testQueuedDeposits(bool native) {
+    static float peak;
+    Engine recording = engine;
+    recording.ground.set = [](uintptr_t g, const gt::earth::Address* a, const Cell* c) {
+        peak = std::max(peak, c->height() - ground.at(a->index).height());
+        engine.ground.set(g, a, c);
+    };
+    VisitSoil visit;
+    Session s(site, 0, recording, Recipe{}, L"", visit, native);
+    CHECK(WaitForMultipleObjects(DWORD(s.builders.size()), s.builders.data(), TRUE, 10000) == WAIT_OBJECT_0);
+    CHECK(s.restored && s.ground.native == native);
+    s.stage = Stage::Running;
+    s.link.limited = true;
+    const int span = native ? 1 : 4, row = native ? 288 : 256, col = 32;
+    World w(N / span, N / span);
+    Params p = defaults();
+    p.dx = s.frame.dx;
+    const int i = w.at(row / span, col / span);
+    for (int k = 0; k < 2; ++k) {
+        w.f[Z][i + k] = ground[at(row, col + k * span)].height();
+        w.f[SEEN][i + k] = 1.f;
+        w.f[ACC][i + k] = w.f[DEP][i + k] = .4f;
+        // A dry strip forces the second 1 m cell to spread its lift over only 12 columns.
+        for (int r = 0; r < span; ++r) {
+            const bool dry = !native && k == 1 && r == 0;
+            for (int c = 0; c < span; ++c) depth[at(row + r, col + k * span + c)] = dry ? 0.f : 1.f;
+        }
+    }
+    std::vector<int> busy(s.ground.blocks()), ending;
+    std::vector<std::pair<float, int>> score{{1.f, i}};
+    std::vector<Job> out;
+    std::deque<Sample> replies;
+    s.choose(w, p, score, busy, out);
+    CHECK(s.jobs.size() == 1 && s.jobs.front().changed == 3);
+    if (native) {
+        peak = 0;
+        s.link.room = 1;
+        s.write(1. / 60);
+        CHECK(s.inbox.empty() && std::abs(peak - .4f) < 1e-5f);
+    }
+    s.unload(true);
+    if (!native) s.begin(w, p, busy, ending);
+    int passes = 0;
+    do {
+        CHECK(++passes <= 4);
+        peak = 0;
+        s.link.room = Link::perSend;
+        s.write(1. / 60);
+        // The game can write before the worker sees the stop request.
+        if (native && passes == 1) s.begin(w, p, busy, ending);
+        CHECK(s.inbox.size() == 1);
+        s.take(w, replies, busy, 1);
+        std::printf("  %g m grid, queued deposit pass %d, peak %.6f m\n", p.dx, passes, peak);
+        CHECK(peak > 0 && peak <= .15001f);
+        CHECK(replies.front().made[1] <= .12001f);
+        if (!native) CHECK(replies.front().made[0] <= .12001f);
+    } while (!s.flush(w, p, busy, ending));
+    CHECK(passes == 4 && std::abs(s.report().fill - .8 * p.dx * p.dx) < 1e-5);
+    for (int j : {i, i + 1}) CHECK(std::abs(w.f[ACC][j]) < 1e-5f && std::abs(w.f[MOVED][j] - .4f) < 1e-5f);
+}
+
 // Drive the two halves of shutdown separately. No GPU or wall clock controls when a reply arrives.
 void testNativeShutdown() {
     VisitSoil visit;
@@ -1377,7 +1439,13 @@ int main(int count, char** words) {
     freeSite[0] = [](uintptr_t s, uintptr_t, uintptr_t, uintptr_t) { return freed = s, uintptr_t{}; };
     netStep = [](uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return net.run(ground), uintptr_t{}; };
     build();
-    if (mode == "native") return testNativeShutdown(), testNativeWrites(), 0;
+    if (mode == "native") {
+        testNativeShutdown();
+        testNativeWrites();
+        testQueuedDeposits(false);
+        testQueuedDeposits(true);
+        return 0;
+    }
     if (mode == "packet") mixedBed();
     const auto first = ground;
     const auto water = std::make_unique<Water>();

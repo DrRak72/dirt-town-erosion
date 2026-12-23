@@ -86,7 +86,9 @@ Sand and mud settle wherever the water has carried them. At high speeds the wate
 
 In an open river, the excess goes off the map. The mod checks that there's a wet path to an exit, and current over a waterfall counts. In a closed basin, it uses up the space in the same pool first. It reports leftover suspended soil and skipped terrain changes separately.
 
-The progress card estimates the volume and number of column writes still in the queue. A deep deposit can take several writes. The card switches to a final check when the queue empties or less than 0.001 m³ remains.
+Each pass raises the bed by up to 12 cm on average per flow cell and up to 15 cm in any one column. These limits apply even to deposits queued before you pressed stop. The mod carries the rest over to later passes.
+
+The progress card estimates the volume and number of column writes still in the queue. The card switches to a final check when the queue empties or less than 0.001 m³ remains.
 
 After the water drops its load, the final message lists skipped cuts and fills if they total at least 0.05 m³. These include thin layers and changes the game refused. At 25 cm resolution the mod skips deposits of 0.5 mm or less. A patch taking less than 7.5 mm per attempt gets up to 16 attempts. A refusal counts as eight. The mod keeps the net amount of waiting soil for the rest of this visit.
 
@@ -229,7 +231,7 @@ Mobile sand is 0.25 mm quartz grains. The [Rouse number](https://www.hec.usace.a
 
 Only the suspended share of the sand mixes sideways with the water. The [horizontal diffusion coefficient](https://www.hec.usace.army.mil/confluence/rasdocs/d2sd/ras2dsedtr/6.0/model-description/total-load-transport-equation/horizontal-diffusion-coefficients) is half the shared water depth times shear velocity, with an allowance for the mixing that the numerical scheme adds. When a current runs diagonally, part of the load can cross two connected faces in one flow step. Otherwise the grid would spread a plume too far sideways, mostly in straight diagonal streams. Some extra spreading remains between the eight grid directions.
 
-The 1 m solver has one more step, because it has to turn the mean change in each flow cell into a profile on the game's 25 cm columns. It adapts [piecewise parabolic reconstruction](https://mom6.readthedocs.io/en/main/PPM.html) to preserve volume and match adjacent profiles, follows sloping beds, and blends the sand share across cell edges. When you stop, it places deposits in passes of up to 12 cm on average, with a 15 cm maximum per column per pass.
+The 1 m solver has one more step, because it has to turn the mean change in each flow cell into a profile on the game's 25 cm columns. It adapts [piecewise parabolic reconstruction](https://mom6.readthedocs.io/en/main/PPM.html) to preserve volume and match adjacent profiles, follows sloping beds, and blends the sand share across cell edges.
 
 If a player's edit exposes rock before a cut arrives, the mod subtracts the canceled load from the water or the estimated export. The log compares the volume cut with everything deposited, suspended, exported, and pending. Pending here means unwritten fills minus unwritten cuts.
 
