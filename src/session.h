@@ -285,7 +285,7 @@ class Session {
     std::vector<float> original;     // Filled while Rebuilding, then constant.
     std::vector<uint8_t> rivers;     // Written by the finder before riversDone, then constant.
     // Swap complete depth surveys. The game and the solver never access the same buffer at once.
-    std::vector<WaterSample> seen, nextWater, reading;
+    WaterSurvey seen, nextWater, reading;
     bool waterReady{};               // Guarded by `gate` with nextWater.
     SRWLOCK gate = SRWLOCK_INIT;
     Totals totals{};                 // Guarded by `gate`.
@@ -339,7 +339,7 @@ class Session {
         if (to < frame.rows) return;
         {
             Lock lock(gate);
-            nextWater.swap(seen);
+            std::swap(nextWater, seen);
             waterReady = true;
         }
         depthRow = 0;
@@ -569,9 +569,9 @@ class Session {
         if (!fromCopy) saveGround();
         // Allocate the full depth surveys off the game thread before publishing the map.
         const size_t countCells = size_t(frame.rows) * frame.cols;
-        seen.resize(countCells);
-        nextWater.resize(countCells);
-        reading.resize(countCells);
+        seen.resize(countCells, ground.native);
+        nextWater.resize(countCells, ground.native);
+        reading.resize(countCells, ground.native);
         ground.shutUntil.resize(countCells);
         if (ground.native) ground.nativeShore.assign(countCells, -INFINITY);
         else {
@@ -798,12 +798,11 @@ class Session {
         {
             Lock lock(gate);
             if (!waterReady) return false;
-            reading.swap(nextWater);
+            std::swap(reading, nextWater);
             waterReady = false;
         }
         for (int r = 0; r < frame.rows; ++r)
-            for (int c = 0; c < frame.cols; ++c)
-                w.observe(w.at(r, c), reading[size_t(r) * frame.cols + c]);
+            w.observe(w.at(r, 0), reading, size_t(r) * frame.cols, frame.cols);
         return true;
     }
     void connect(World& w) {

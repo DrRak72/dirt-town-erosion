@@ -483,7 +483,8 @@ void receding() {
     Ground g;
     CHECK(g.open(site, engine.ground));
     g.shore.resize(size_t(cellsAcross) * cellsAcross);
-    std::vector<WaterSample> depths(g.shore.size());
+    WaterSurvey depths;
+    depths.resize(g.shore.size(), g.native);
     std::vector<uint8_t> wet(g.blocks());
     constexpr int r = 10, c = 4;
     const int cell = r * cellsAcross + c;
@@ -495,7 +496,8 @@ void receding() {
     sample(.26f, .22f);
     sample(.001f, 0);
     sample(0, 0);
-    CHECK(!depths[cell].depth && depths[cell].bed > 1e5f);
+    CHECK(!depths.cells[cell].depth && depths.cells[cell].bed > 1e5f);
+    for (auto mm : depths.sides[cell].mm) CHECK(mm == 65535);
     CHECK(g.shore[cell].wet == 3);
     CHECK(g.shore[cell].level > ground[a].height() + .2f);
     // A 25 cm stream along the west edge of a cell can only reach that bank.
@@ -504,9 +506,9 @@ void receding() {
     World w(16, 16);
     const int j = w.at(8, 8);
     w.measured = true;
-    w.f[Z][j] = 10, w.f[H][j] = depths[cell].depth;
+    w.f[Z][j] = 10, w.f[H][j] = depths.cells[cell].depth;
     w.f[TE][j] = w.f[TAU][j] = 12;
-    w.observe(j, depths[cell]);
+    w.observe(j, depths, cell, 1);
     for (int i : {j - 1, j + 1}) {
         w.f[Z][i] = 10.5f, w.f[K][i] = .001f, w.f[TC][i] = 2;
     }
@@ -521,7 +523,7 @@ void receding() {
     float bed = 0;
     g.columns(r, c, [&](int, uint32_t i) { depth[i] = .3f, bed += ground[i].height(); });
     sample(.3f, .3f);
-    CHECK(std::abs(depths[cell].depth - .3f) < 1e-5f && std::abs(depths[cell].bed - bed / 16) < 1e-5f);
+    CHECK(std::abs(depths.cells[cell].depth - .3f) < 1e-5f && std::abs(depths.cells[cell].bed - bed / 16) < 1e-5f);
     // A falling lake crosses a gentle slope. Preserve the submerged strip
     // that received a thin deposit before the last trickle left the low row.
     const auto before = ground;
@@ -556,7 +558,7 @@ void receding() {
     CHECK(!std::isfinite(g.shore[cell].covered) && g.shore[cell].wet == 2);
     g.columns(r, c, [&](int, uint32_t i) { depth[i] = 0; });
     sample(0, 0);
-    CHECK(!depths[cell].depth && depths[cell].bed > 1e5f);
+    CHECK(!depths.cells[cell].depth && depths.cells[cell].bed > 1e5f);
 }
 
 // Hold the last packet after the physics has finished. The off message must wait for the send.

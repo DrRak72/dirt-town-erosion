@@ -213,7 +213,7 @@ struct Ground {
     }
 
     // Mean depth of the water over each flow cell in rows [first, last). Marks blocks that hold water.
-    void depths(int first, int last, std::vector<WaterSample>& seen, std::vector<uint8_t>& wet) {
+    void depths(int first, int last, WaterSurvey& seen, std::vector<uint8_t>& wet) {
         const auto* depth = reinterpret_cast<const float*>(surface.terrain.depths);
         const auto& g = surface.grid;
         if (native) {
@@ -223,7 +223,7 @@ struct Ground {
                 const size_t row = size_t(r / 8) * across;
                 for (int c = 0; c < frame.cols; ++c, ++i) {
                     const float h = depth[i];
-                    auto& sample = seen[i];
+                    auto& sample = seen.cells[i];
                     sample = {h > 0 && h < 1e4f ? h : 0};
                     if (sample.depth <= thin) continue;
                     const float bed = column[i].height();
@@ -278,11 +278,14 @@ struct Ground {
                 prior.dry = !area;
                 sum /= float(x1 * z1);
                 if (!(sum > 0 && sum < 1e4f)) sum = 0;
-                WaterSample& sample = seen[size_t(r) * frame.cols + c];
+                const size_t cell = size_t(r) * frame.cols + c;
+                auto& sample = seen.cells[cell];
                 sample = {sum};
+                auto& sides = seen.sides[cell];
+                sides = {};
                 if (area)
                     for (int k = 0; k < 4; ++k)
-                        sample.sides.mm[k] = uint16_t(std::min(65534.f, side[k] * 1000 / (k < 2 ? z1 : x1) + .5f));
+                        sides.mm[k] = uint16_t(std::min(65534.f, side[k] * 1000 / (k < 2 ? z1 : x1) + .5f));
                 if (area == 0xffff && sum > .02f) {
                     float bed = 0;
                     columns(r, c, [&](int, uint32_t i) { bed += column[i].height(); });

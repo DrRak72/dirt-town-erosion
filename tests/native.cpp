@@ -142,10 +142,22 @@ int main() {
     g.inspect(block, 0, s);
     CHECK(s.spot[slot].rate == g.materials.soil[Dirt].rate && near(s.spot[slot + 2].rate / s.spot[slot].rate, .1f));
     water[id] = .2f;
-    std::vector<WaterSample> survey(columnCount);
+    WaterSurvey survey;
+    survey.resize(columnCount, g.native);
     g.depths(0, rows, survey, wet);
-    CHECK(wet[block] == 2 && !wet[block - 1] && near(survey[id].depth, .2f) && survey[id].bed == 11);
-    CHECK(!survey[id - 1].depth);
+    CHECK(survey.sides.empty());
+    CHECK(wet[block] == 2 && !wet[block - 1] && near(survey.cells[id].depth, .2f) && survey.cells[id].bed == 11);
+    CHECK(!survey.cells[id - 1].depth);
+    World world(rows, width);
+    const int i = world.at(r, c);
+    world.f[Z][i] = 11.f;
+    world.f[ACC][i] = .05f;
+    world.observe(i, survey, id, 1);
+    CHECK(near(world.f[SEEN][i], .2f) && near(world.f[OFFSET][i], -.05f));
+    CHECK(world.faces.empty());
+    world.measured = true;
+    world.f[H][i] = .3f;
+    for (int bank : {i - 1, i + 1, i - world.stride, i + world.stride}) CHECK(near(bankDepth(world, bank, i), .15f));
     Relief shape;
     shape.shear = 6;  // Gusts start to cut bare clay at 8 Pa.
     shape.sandShare = .75f;

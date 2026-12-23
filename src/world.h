@@ -92,8 +92,17 @@ struct Faces {
 };
 struct WaterSample {
     float depth{};
-    float bed{1e6f};  // Mean bed height, only where all 16 columns were underwater.
-    Faces sides{};
+    float bed{1e6f};  // Mean bed height where water covers the whole cell.
+};
+// A 25 cm flow cell is a single column. Only a 1 m cell can have a
+// different measured depth at each of its four sides.
+struct WaterSurvey {
+    std::vector<WaterSample> cells;
+    std::vector<Faces> sides;
+    void resize(size_t count, bool native) {
+        cells.resize(count);
+        sides.resize(native ? 0 : count);
+    }
 };
 
 struct World {
@@ -103,7 +112,7 @@ struct World {
     std::vector<int> use;      // Active blocks, row by row.
     std::vector<int> rowStart; // First entry in `use` for each block row.
     std::vector<int> front;    // Dry blocks that the current wave can reach.
-    std::vector<Faces> faces;
+    std::vector<Faces> faces;  // Empty when each cell already represents a single column.
     std::vector<float> saturation;
     std::vector<uint8_t> failurePath;  // Two bits per direction for the distance to a wet toe.
     std::unordered_map<int, std::vector<Portion>> portions;
@@ -142,10 +151,16 @@ struct World {
     // shoreline and the final deposits. Bound the effect of other terrain edits.
     void observe(int i, WaterSample sample) {
         f[SEEN][i] = sample.depth;
-        faces[i] = sample.sides;
         const float limit = .5f * sample.depth;
         f[OFFSET][i] = sample.depth > .02f && sample.bed < 1e5f && f[Z][i] < 1e5f && (planned(i) || f[MOVED][i])
             ? std::clamp(sample.bed - bed(i), -limit, limit) : 0.f;
+    }
+    void observe(int i, const WaterSurvey& survey, size_t cell, int count) {
+        if (!survey.sides.empty()) {
+            if (faces.empty()) faces.resize(size());
+            std::copy_n(survey.sides.data() + cell, count, faces.data() + i);
+        }
+        for (int c = 0; c < count; ++c) observe(i + c, survey.cells[cell + c]);
     }
     V beds(int i) const {
         const V change = _mm256_load_ps(f[ACC] + i);
@@ -156,7 +171,6 @@ struct World {
         live.assign(size_t(br) * bc, 0);
         special.assign(size_t(br) * bc, 0);
         const size_t n = size();
-        faces.resize(n);
         for (int k = 0; k < COUNT; ++k) {
             // The system hands out zeroed pages on first use, so ground that stays dry costs no memory.
             block[k] = std::calloc(n * 4 + 32, 1);

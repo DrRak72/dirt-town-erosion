@@ -60,12 +60,13 @@ To compare runs, keep the camera, graphics settings, power limit, speed, and GPU
 1. With erosion off, let the game settle for 30 seconds and record the frame rate.
 2. Start with **Solver only** enabled. After startup finishes, run for 60 seconds and stop.
 3. Reload the same starting save. Disable **Solver only**, start erosion, and repeat the measurement. **This run changes terrain.** Stay on the site until shutdown finishes.
+4. Leave the camera in place after shutdown and measure another 30 seconds with erosion off. The game can keep updating water and loose soil after the mod stops.
 
 Compare the `Performance` lines in `mods/modloader.log`. They report the version, mode, backend, grid spacing, average FPS, frame time, simulated seconds, columns written, and time in the terrain writer. The averages cover the running stage since startup. A zero baseline means the mod had too few frames to estimate it. The writer timing excludes the game's later work to update and draw the terrain.
 
 The log also counts how many 32x32 terrain tiles changed. Each tile counts once per simulation tick with a successful edit, even when several 8x8 solver blocks touch it. Divide tile updates by writing ticks to see how widely the edits spread. The game schedules its own terrain rebuilds separately.
 
-The first comparison measures the cost of surveying and simulating. The second estimates the extra cost of applying changes. Keep the runs short because the solver limits pending cuts and fills, while full erosion changes the ground and water.
+The first comparison measures the cost of surveying and simulating. The second estimates the extra cost of applying changes. The final measurement shows how much of the slowdown persists after the solver exits. Keep the runs short because the solver limits pending cuts and fills, while full erosion changes the ground and water.
 
 ### Speed
 

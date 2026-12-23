@@ -622,7 +622,7 @@ inline Wear wear(const World& w, const Params& p, int i, float shear) {
 // opposite bank. Scale the wetted face down if the modeled flow recedes.
 inline float bankDepth(const World& w, int bank, int water) {
     const float depth = contactDepth(w, water);
-    if (!w.measured || depth <= .002f) return depth;
+    if (!w.measured || w.faces.empty() || depth <= .002f) return depth;
     const int side = bank == water - 1 ? 0 : bank == water + 1 ? 1 : bank < water ? 2 : 3;
     const uint16_t mm = w.faces[water].mm[side];
     if (mm == 65535) return depth;
