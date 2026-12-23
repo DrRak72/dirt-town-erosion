@@ -1,54 +1,46 @@
 @echo off
+rem build.bat                 builds mod\rak_erosion.dll
+rem build.bat test            builds it and runs every test affected since its last pass
+rem build.bat NAME            builds and runs one test, such as transport
+rem build.bat compare [...]   times CUDA against DirectCompute
 setlocal
-call "%~dp0third_party\veil-sdk\vsenv.bat" || exit /b 1
+call "%~dp0env.bat" || exit /b 1
 cd /d "%~dp0"
+for %%T in (ninja.exe) do if "%%~$PATH:T"=="" (
+    echo Ninja was not found. In the Visual Studio Installer, add "C++ CMake tools for Windows".
+    exit /b 1
+)
 if not exist build mkdir build
-set "FLAGS=/nologo /MT /EHa /std:c++20 /O2 /arch:AVX2 /Ithird_party\veil-sdk /Fobuild\"
-if /i "%~1"=="soil" goto soil
-set "COMPARE="
 set "GPU="
-set "CUDALIB="
+set "LIBS="
+set "DEFINES="
+set "TESTS="
 if not defined EROSION_CPU (
-    call "%~dp0direct.bat" build || exit /b 1
-    set "GPU=/DRAK_EROSION_GPU build\direct.obj"
-    set "CUDALIB=d3d11.lib"
+    set "GPU=build\direct.obj"
+    set "LIBS=d3d11.lib"
+    set "DEFINES=/DRAK_EROSION_GPU"
+    set "TESTS=build\gpu.ok"
 )
 if defined GPU if exist "%CUDA_PATH%\bin\nvcc.exe" if not defined EROSION_DIRECT_ONLY (
-    call "%~dp0cuda.bat" build\flow_cuda.obj || exit /b 1
-    set "GPU=%GPU% /DRAK_EROSION_CUDA build\flow_cuda.obj"
-    set "CUDALIB=%CUDALIB% "%CUDA_PATH%\lib\x64\cudart_static.lib""
-    set "COMPARE=1"
+    set "GPU=%GPU% build\flow_cuda.obj"
+    set "LIBS=%LIBS% "%CUDA_PATH%\lib\x64\cudart_static.lib""
+    set "DEFINES=%DEFINES% /DRAK_EROSION_CUDA"
+    set "TESTS=%TESTS% build\compare.ok"
 )
-cl %FLAGS% /W4 /DNDEBUG src\rak_erosion.cpp %GPU% /LD /Fe:mod\rak_erosion.dll /link /IMPLIB:build\rak_erosion.lib user32.lib %CUDALIB% || exit /b 1
+rem A phony target needs an input, or Ninja treats it as always out of date.
+> build\config.ninja (
+    echo gpu = %GPU%
+    echo libs = %LIBS%
+    echo define_gpu = %DEFINES%
+    echo build solvers: phony build.ninja %GPU%
+    echo build gpu_tests: phony build.ninja %TESTS%
+)
+set /a JOBS=NUMBER_OF_PROCESSORS / 2 + 1
 if /i "%~1"=="compare" goto compare
-if /i not "%~1"=="test" exit /b 0
-cl %FLAGS% /W4 tests\relief.cpp /Fe:build\relief.exe || exit /b 1
-build\relief.exe || exit /b 1
-cl %FLAGS% /W4 tests\native.cpp /Fe:build\native.exe /link user32.lib || exit /b 1
-build\native.exe || exit /b 1
-if defined GPU (
-    cl %FLAGS% /W4 tests\gpu.cpp %GPU% /Fe:build\gpu.exe /link %CUDALIB% || exit /b 1
-    build\gpu.exe || exit /b 1
-    if defined COMPARE call :compare || exit /b 1
-)
-cl %FLAGS% /W4 tests\transport.cpp /Fe:build\transport.exe || exit /b 1
-build\transport.exe || exit /b 1
-cl %FLAGS% /W4 tests\eddies.cpp %GPU% /Fe:build\eddies.exe /link %CUDALIB% || exit /b 1
-build\eddies.exe || exit /b 1
-cl %FLAGS% /W4 tests\recycle.cpp /Fe:build\recycle.exe || exit /b 1
-build\recycle.exe || exit /b 1
-cl %FLAGS% /W4 tests\link.cpp /Fe:build\link.exe || exit /b 1
-build\link.exe || exit /b 1
-cl %FLAGS% /W4 tests\site.cpp /Fe:build\site.exe /link user32.lib || exit /b 1
-build\site.exe || exit /b 1
-:soil
-cl %FLAGS% /W4 tests\soil.cpp /Fe:build\soil.exe || exit /b 1
-build\soil.exe
+ninja -j %JOBS% %1
 exit /b %errorlevel%
 
 :compare
-if not defined COMPARE exit /b 1
-cl %FLAGS% /W4 tests\compare.cpp %GPU% /Fe:build\compare.exe /link %CUDALIB% || exit /b 1
-if /i "%~1"=="compare" shift
-build\compare.exe %1 %2 %3
+ninja -j %JOBS% build\compare.exe || exit /b 1
+build\compare.exe %2 %3 %4
 exit /b %errorlevel%

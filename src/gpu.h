@@ -6,7 +6,7 @@ namespace erosion::cuda_flow {
 enum Slot { H, Q, R, S, M, EXPORT_MASS, REM, Z, LIFT, SPEED, MIX, MIXS, SRC, LEVEL, EDGE, PUSHX, PUSHZ, DRAGX, DRAGZ, STIR, ROLLX, ROLLZ, TARGET,
             C, CM, VX, VZ, PX, PZ, KEEP, SQ, SR, MQ, MR, fields };
 constexpr int inputs = C, outputs = Z;
-struct Neighbors { int left, right, up, down, northeast, southwest, southeast; };
+struct Neighbors { int left, right, up, down, northeast, southwest, southeast, northwest; };
 struct Slice {
     int pitch, end;
     float dx, dt, vdt, gdt, gdtn2, fastest, lim, band, pull, n2;
@@ -118,7 +118,7 @@ inline void Gpu::pack(World& w, int resident) {
         const int o = offset[b];
         if (!o) continue;
         const int y = b / w.bc, x = b % w.bc;
-        pool.adj[o / 64] = {get(y, x - 1), get(y, x + 1), get(y - 1, x), get(y + 1, x), get(y - 1, x + 1), get(y + 1, x - 1), get(y + 1, x + 1)};
+        pool.adj[o / 64] = {get(y, x - 1), get(y, x + 1), get(y - 1, x), get(y + 1, x), get(y - 1, x + 1), get(y + 1, x - 1), get(y + 1, x + 1), get(y - 1, x - 1)};
         if (o / 64 < resident) continue;
         const int i = w.at(y * 8, x * 8);
         for (int j = 0; j < cuda_flow::TARGET; ++j) {

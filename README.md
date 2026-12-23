@@ -4,7 +4,7 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.8.7 reduces the work to inspect terrain and record edits. It keeps the 25 cm solver, write order, and sediment rules from [0.8.6](https://github.com/DrRak72/dirt-town-erosion/releases/tag/v0.8.6). Thanks to [phiresky](https://github.com/DrRak72/dirt-town-erosion/pull/1) for improvements to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing on AMD and Intel GPUs.
+Version 0.8.8 keeps a muddy plume narrow whichever way the river runs. In tests of shallow water at 22.5 degrees to the grid, 0.8.7 made the plume 10% too wide on the 25 cm grid and 17% on the 1 m grid. Both are now within 1%. Everything else works as it did in [0.8.7](https://github.com/DrRak72/dirt-town-erosion/releases/tag/v0.8.7). Thanks to [phiresky](https://github.com/DrRak72/dirt-town-erosion/pull/1) for improvements to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing on AMD and Intel GPUs.
 
 ## What you need
 
@@ -166,7 +166,7 @@ In an earlier live test, the host sent a returning guest the eroded terrain. I h
 
 GitHub Actions runs the CPU and site tests on Windows for pull requests and pushes to `main`. It packages the DirectCompute build, then adds CUDA using the compiler, headers, and static runtime from [NVIDIA's CUDA 12.9.0 archives](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.0.json). Pushing a version tag that matches `mod.toml` runs the same checks and publishes both ZIPs and their SHA-256 checksums on GitHub Releases. Run the GPU tests locally on compatible hardware.
 
-You need Visual Studio 2022 or later with the **Desktop development with C++** workload. From the repository root in PowerShell, build the DLL:
+You need Visual Studio 2022 or later with the **Desktop development with C++** workload, including **C++ CMake tools for Windows** for its copy of Ninja. From the repository root in PowerShell, build the DLL:
 
 ```powershell
 .\build.bat
@@ -178,13 +178,17 @@ To build it and run the tests:
 .\build.bat test
 ```
 
+A test runs again only after something it uses has changed. To run one test, name it, as in `.\build.bat transport`. To run them all from scratch, delete the `build` folder first. The first build can spend a minute setting up the compiler, and later builds reuse that setup from `build\msvc.bat`.
+
 The build compiles the DirectCompute shaders with `fxc` from the Windows SDK. If you have the CUDA toolkit, the build finds it through `CUDA_PATH`, adds the CUDA solver for `sm_86`, and links the static runtime. Set `EROSION_DIRECT_ONLY=1` to leave out CUDA, or `EROSION_CPU=1` to leave out both GPU solvers. It all ends up in the DLL, so players don't need a shader compiler or a CUDA installation.
 
-The GPU tests need a compatible GPU and driver. They run each GPU solver in the build and compare it with the CPU, including flood expansion and recovery after a simulated failure. The DirectCompute tests also check buffer reuse across site changes and narrow channels with dry banks. The site tests check parallel terrain generation, cache reuse and invalidation, and progress during startup and shutdown.
+The GPU tests need a compatible GPU and driver. They run each GPU solver in the build and compare it with the CPU, including flood expansion and recovery after a simulated failure. Shallow water crosses the grid at eight bearings in one of these tests. The DirectCompute tests also check buffer reuse across site changes and narrow channels with dry banks. The site tests check parallel terrain generation, cache reuse and invalidation, and progress during startup and shutdown.
 
 Other tests cover the following cases.
 
-- A dam break in four directions, flow along five bearings, momentum transport, and plume width at six angles.
+- A dam break in four directions, flow along five bearings, momentum transport, and plume width at 13 angles.
+- A plume with sharp edges, which must never get muddier than it started.
+- A dam break onto a dry, rough bed. Its front must land close to that of a separate, finer solver.
 - Sediment conservation, grain sorting, settling rates, saturation and drainage, downhill transport, gravity in still water, protected wedges, and thin or mixed deposits.
 - Awkward cases, such as drying shorelines, a diagonal sandbar, repeated cuts and deposits on a sloping 25 cm bed, cuts and fills at the gravel line at the same time, speed changes, blocked writes, and soil that returns to the springs.
 
@@ -220,7 +224,7 @@ With `gpu = 0`, the mod uses the 1 m CPU solver. Set it before you start erosion
 
 ### Flow
 
-The game supplies a depth survey every 2 game seconds. In deep water, the solver moves the upper 4 m and counts the whole water column in the pressure head. Currents carry momentum around turns on a [staggered grid](https://www.mdpi.com/2311-5521/5/3/149). Manning friction uses both velocity components, so rotating a straight river doesn't change the drag.
+The game supplies a depth survey every 2 game seconds. In deep water, the solver moves the upper 4 m and counts the whole water column in the pressure head. Currents carry momentum around turns on a [staggered grid](https://www.mdpi.com/2311-5521/5/3/149). Manning friction uses both velocity components, so rotating a straight river doesn't change the drag. When water breaks onto a dry bed, friction sets the speed of the front. In a test with 1 m of water, the front lands within 2 m of a separate, finer solver after 16 seconds.
 
 ### Erosion and settling
 
@@ -230,7 +234,7 @@ Sand settles at 3 cm/s, and silt and clay settle together at 1 mm/s. The rate de
 
 Mobile sand is 0.25 mm quartz grains. The [Rouse number](https://www.hec.usace.army.mil/confluence/rasdocs/rassed1d/1d-sediment-transport-technical-reference-manual/bed-change/rouse-diffusion-method) compares their settling speed with turbulent mixing. The Greimann suspended fraction, van Rijn-Wu bed speed, and Soulsby-Whitehouse threshold for loose grains are all in the [HEC-RAS 2D sediment manual](https://www.hec.usace.army.mil/software/hec-ras/documentation/HEC-RAS%202D%20Sediment%20Technical%20Reference%20Manual-v6.4.1.pdf#page=36). The mod uses its bed stress as an estimate of the stress on grains, and it combines travel times near the bed and in suspension.
 
-Only the suspended share of the sand mixes sideways with the water. The [horizontal diffusion coefficient](https://www.hec.usace.army.mil/confluence/rasdocs/d2sd/ras2dsedtr/6.0/model-description/total-load-transport-equation/horizontal-diffusion-coefficients) is half the shared water depth times shear velocity, with an allowance for the mixing that the numerical scheme adds. When a current runs diagonally, part of the load can cross two connected faces in one flow step. Otherwise the grid would spread a plume too far sideways, mostly in straight diagonal streams. Some extra spreading remains between the eight grid directions.
+Only the suspended share of the sand mixes sideways with the water. The [horizontal diffusion coefficient](https://www.hec.usace.army.mil/confluence/rasdocs/d2sd/ras2dsedtr/6.0/model-description/total-load-transport-equation/horizontal-diffusion-coefficients) is half the shared water depth times shear velocity, with an allowance for the mixing that the numerical scheme adds. When a current runs diagonally, part of the load can cross two connected faces in one flow step. Otherwise the grid would spread a plume too far sideways, mostly in straight diagonal streams. That step is the [N scheme](https://ntrs.nasa.gov/api/citations/19950017045/downloads/19950017045.pdf), which spreads least among simple schemes that never create negative loads. Between the eight grid directions it still spreads too much, so a second flux takes back the remainder. A limiter keeps that flux from making any cell muddier than its neighbors. In a test at 13 angles, a plume 2.15 m wide stays within 1 cm of its expected width.
 
 The 1 m solver has one more step, because it has to turn the mean change in each flow cell into a profile on the game's 25 cm columns. It adapts [piecewise parabolic reconstruction](https://mom6.readthedocs.io/en/main/PPM.html) to preserve volume and match adjacent profiles, follows sloping beds, and blends the sand share across cell edges.
 

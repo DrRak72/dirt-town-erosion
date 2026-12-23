@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <map>
 
+#include <timeapi.h>
+#pragma comment(lib, "winmm")
+
 using namespace erosion;
 #define CHECK(x) ((x) ? void() : (std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x), std::exit(1)))
 
@@ -38,6 +41,8 @@ std::map<std::string, std::string> values;
 std::vector<std::string> logs;
 coop::Net net;
 bool online{}, refusing{};  // The game refuses every change while `refusing` is set.
+// Fails a hung thread. A busy computer can keep the low-priority builders waiting well past ten seconds.
+constexpr DWORD patience = 60000;
 std::function<void()> extra;  // Runs every step, for a player who digs or rain that wets the ground.
 
 template <class T> void write(size_t offset, T value) { std::memcpy(memory.data() + offset, &value, sizeof value); }
@@ -244,7 +249,7 @@ Result run(Water& water, int seconds) {
     // Leave room for two bed updates without triggering the game's 10-second skip threshold.
     const auto start = session->report().simulated;
     const auto pace = [&](int elapsed) {
-        const auto deadline = GetTickCount64() + 10000;
+        const auto deadline = GetTickCount64() + patience;
         while (session->report().simulated + 2 * defaults().tick < start + elapsed) {
             CHECK(session->stage == Stage::Running && GetTickCount64() < deadline);
             Sleep(1);
@@ -602,7 +607,7 @@ void startup() {
         CHECK(builders == std::clamp(requested ? requested : threads / 2 - 1, 1, std::min(threads, 8)));
         CHECK(session->checks() == 16 && session->blockCount() == blocksAcross * blocksAcross);
         // Hold each probe until every builder has entered the shared lock.
-        const auto deadline = GetTickCount64() + 10000;
+        const auto deadline = GetTickCount64() + patience;
         while (holding != builders) {
             CHECK(GetTickCount64() < deadline);
             Sleep(1);
@@ -684,7 +689,7 @@ void reloadDeposits() {
                     turn();
                 }
                 CHECK(on && session && session->player == player && visitSoil.entries.empty());
-                const auto deadline = GetTickCount64() + 10000;
+                const auto deadline = GetTickCount64() + patience;
                 while (session->stage == Stage::Rebuilding) {
                     CHECK(GetTickCount64() < deadline);
                     Sleep(1);
@@ -746,7 +751,7 @@ void diagnostic(const std::vector<Cell>& first) {
         }
         // Supply fixed frame intervals independent of how fast the test machine is.
         for (int k = 0; k <= 100; ++k) session->recordFrame(1000 + 20 * k);
-        const auto deadline = GetTickCount64() + 30000;
+        const auto deadline = GetTickCount64() + patience;
         while (session->report().simulated < 12) {
             CHECK(GetTickCount64() < deadline);
             for (int i = 0; i < 12; ++i) turn();
@@ -782,7 +787,7 @@ void diagnostic(const std::vector<Cell>& first) {
     player = 0;
     begin();
     CHECK(!session->solverOnly);
-    const auto deadline = GetTickCount64() + 30000;
+    const auto deadline = GetTickCount64() + patience;
     for (int i = 0; !writes; ++i) {
         CHECK(GetTickCount64() < deadline);
         turn();
@@ -1102,7 +1107,7 @@ void testNativeWrites() {
     };
     VisitSoil visit;
     Session s(site, 0, recording, Recipe{}, L"", visit, true);
-    CHECK(WaitForMultipleObjects(DWORD(s.builders.size()), s.builders.data(), TRUE, 10000) == WAIT_OBJECT_0);
+    CHECK(WaitForMultipleObjects(DWORD(s.builders.size()), s.builders.data(), TRUE, patience) == WAIT_OBJECT_0);
     CHECK(s.restored && s.ground.native && s.frame.dx == .25f);
     s.stage = Stage::Running;
     s.link.limited = true;  // Give each tick an exact column limit, independent of the clock.
@@ -1175,7 +1180,7 @@ void testQueuedDeposits(bool native) {
     };
     VisitSoil visit;
     Session s(site, 0, recording, Recipe{}, L"", visit, native);
-    CHECK(WaitForMultipleObjects(DWORD(s.builders.size()), s.builders.data(), TRUE, 10000) == WAIT_OBJECT_0);
+    CHECK(WaitForMultipleObjects(DWORD(s.builders.size()), s.builders.data(), TRUE, patience) == WAIT_OBJECT_0);
     CHECK(s.restored && s.ground.native == native);
     s.stage = Stage::Running;
     s.link.limited = true;
@@ -1231,7 +1236,7 @@ void testQueuedDeposits(bool native) {
 void testNativeShutdown() {
     VisitSoil visit;
     Session s(site, 0, engine, Recipe{}, L"", visit, true);
-    CHECK(WaitForMultipleObjects(DWORD(s.builders.size()), s.builders.data(), TRUE, 10000) == WAIT_OBJECT_0);
+    CHECK(WaitForMultipleObjects(DWORD(s.builders.size()), s.builders.data(), TRUE, patience) == WAIT_OBJECT_0);
     CHECK(s.restored && s.ground.native);
     World w(N, N);
     const Params p = defaults();
@@ -1409,6 +1414,9 @@ void refusals(Water& water) {
 }
 
 int main(int count, char** words) {
+    // The game thread and the worker hand time to each other through short sleeps. At the default
+    // 15.6 ms timer, those sleeps take most of the run.
+    timeBeginPeriod(1);
     if (count < 2) {
         const auto start = [&](const char* mode) {
             return _popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r");
@@ -1420,7 +1428,7 @@ int main(int count, char** words) {
             return _pclose(f) == 0;
         };
         // These fixtures wait for low-priority builders. Running the simulations
-        // alongside them can starve the builders past their 10 s deadline on CI.
+        // alongside them would starve the builders.
         bool good = true;
         for (const char* mode : {"native", "startup", "reload"}) good &= finish(start(mode));
         std::vector<FILE*> runs;

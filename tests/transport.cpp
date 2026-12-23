@@ -89,7 +89,7 @@ void rotatingPlume() {
     const float h = .5f, slope = p.n2 / std::pow(h, 4.f / 3);
     const float stress = density * gravity * h * slope;
     const float diffusion = .5f * h * std::sqrt(stress / density);
-    for (float angle : {0.f, 22.5f, 45.f, 135.f, 225.f, 315.f}) {
+    for (float angle : {0.f, 5.f, 11.25f, 22.5f, 30.f, 45.f, 67.5f, 112.5f, 135.f, 202.5f, 225.f, 292.5f, 315.f}) {
         Channel w(136);
         const float a = angle * .01745329252f, u = std::cos(a), v = std::sin(a);
         double initial = 0, variance = 0;
@@ -129,9 +129,74 @@ void rotatingPlume() {
                         angle, field == S ? "sand" : "mud", measured, expected);
             CHECK(std::abs(mass - initial) < 1e-6);
             CHECK(std::abs(along / mass - 12) < .002 && std::abs(lateral / mass) < .002);
-            // Between the eight transport directions some spreading remains.
-            CHECK(std::abs(measured - expected) < (angle == 22.5f ? .40 : .01));
+            CHECK(std::abs(measured - expected) < .01);
         }
+    }
+}
+
+void sharpPlume() {
+    // A patch with sharp edges crosses clear water between the grid
+    // directions. Narrowing the plume can't make any cell muddier than
+    // the patch or take more soil from a cell than it holds.
+    const Params p = defaults();
+    const float h = .5f, slope = p.n2 / std::pow(h, 4.f / 3), stress = density * gravity * h * slope;
+    for (float angle : {11.25f, 22.5f, 67.5f, 202.5f}) {
+        Channel w(136);
+        const float a = angle * .01745329252f, u = std::cos(a), v = std::sin(a);
+        double initial = 0;
+        for (int y = 0; y < w.rows; ++y)
+            for (int x = 0; x < w.cols; ++x) {
+                const int i = w.at(y, x), dx = x - 68, dy = y - 68;
+                w.f[Z][i] = -slope * (dx * u + dy * v);
+                w.f[H][i] = h;
+                w.f[Q][i] = h * u;
+                w.f[R][i] = h * v;
+                w.f[TAU][i] = w.f[TE][i] = stress;
+                w.f[S][i] = w.f[M][i] = std::abs(dx) < 5 && std::abs(dy) < 5 ? .001f : 0.f;
+                initial += w.f[M][i];
+            }
+        w.prime();
+        for (int t = 0; t < 12; t += p.tick) advance(w, p, false);
+        for (int field : {S, M}) {
+            double mass = 0;
+            float low = 1, high = 0;
+            for (int y = 0; y < w.rows; ++y)
+                for (int x = 0; x < w.cols; ++x) {
+                    const float load = w.f[field][w.at(y, x)];
+                    mass += load;
+                    low = std::min(low, load);
+                    high = std::max(high, load);
+                }
+            std::printf("  sharp plume %g degrees, %s, %.6f to %.6f m\n", angle, field == S ? "sand" : "mud", low, high);
+            CHECK(low >= 0 && high <= .0010001f);
+            CHECK(std::abs(mass - initial) < 1e-6);
+        }
+    }
+}
+
+void dryFront() {
+    // One meter of water breaks onto a dry bed of ordinary roughness.
+    // A separate second-order HLL solver puts the 2 cm contour 38.3 m out
+    // after 16 seconds, on both 2.5 cm and 5 cm cells. The ideal front
+    // without friction would be at 79 m, so it can't judge this one.
+    Params p = defaults();
+    for (float dx : {1.f, .25f}) {
+        p.dx = dx;
+        const int left = int(64 / dx);
+        World w(8, int(128 / dx));
+        for (int y = 0; y < w.rows; ++y)
+            for (int x = 0; x < w.cols; ++x) {
+                w.f[Z][w.at(y, x)] = 0;
+                w.f[H][w.at(y, x)] = x < left ? 1.f : 0.f;
+            }
+        w.prime();
+        refresh(w, false);
+        for (int t = 0; t < 16; t += p.tick) advance(w, p, false);
+        float front = 0;
+        for (int x = left; x < w.cols; ++x)
+            if (w.f[H][w.at(4, x)] > .02f) front = (x + 1 - left) * dx;
+        std::printf("  dry front %.2f m cells, %.2f m, reference 38.3 m\n", dx, front);
+        CHECK(std::abs(front - 38.3f) < 1.5f * dx + .5f);
     }
 }
 
@@ -1059,6 +1124,8 @@ int main() {
     uniformFlow();
     fastFlow();
     rotatingPlume();
+    sharpPlume();
+    dryFront();
     sorting();
     movingCurrent();
     weir();

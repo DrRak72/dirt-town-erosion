@@ -1,0 +1,95 @@
+# build.bat finds the compiler, writes build\config.ninja, and runs this file.
+# config.ninja sets gpu, libs, and cuda, and picks which GPU solvers and tests to build.
+ninja_required_version = 1.8
+builddir = build
+include build/config.ninja
+flags = /nologo /MT /EHa /std:c++20 /O2 /arch:AVX2 /W4 /Ithird_party\veil-sdk
+
+# Tests use several threads. Too many at once would starve the timed ones.
+pool tests
+  depth = 3
+pool gpu
+  depth = 1
+
+rule cl
+  command = cl /showIncludes $flags $defines /c $in /Fo$out
+  deps = msvc
+  description = Compile $in
+rule dll
+  command = cl /nologo /MT /LD $in /Fe:$out /link /IMPLIB:build\rak_erosion.lib $gpu user32.lib $libs
+  description = Link $out
+rule exe
+  command = cl /nologo /MT $in /Fe:$out /link $gpu user32.lib $libs
+  description = Link $out
+rule direct
+  command = cmd /d /c direct.bat build
+  description = Compile the DirectCompute solver
+rule cuda
+  command = cmd /d /c cuda.bat $out
+  description = Compile the CUDA solver
+rule run
+  command = cmd /d /c "$in && echo passed > $out"
+  description = Run $in
+  pool = tests
+
+build build\direct.obj: direct | direct.bat src/direct.cpp src/gpu.h src/physics.h src/eddies.h src/world.h src/budget.h src/flow.hlsl src/flow.inl
+build build\flow_cuda.obj: cuda | cuda.bat src/gpu.cu src/gpu.h src/flow.inl
+
+build build\rak_erosion.obj: cl src\rak_erosion.cpp
+  defines = /DNDEBUG $define_gpu
+build mod\rak_erosion.dll: dll build\rak_erosion.obj | solvers
+build dll: phony mod\rak_erosion.dll
+default dll
+
+build build\relief.obj: cl tests\relief.cpp
+build build\native.obj: cl tests\native.cpp
+build build\gpu.obj: cl tests\gpu.cpp
+  defines = $define_gpu
+build build\compare.obj: cl tests\compare.cpp
+  defines = $define_gpu
+build build\transport.obj: cl tests\transport.cpp
+build build\eddies.obj: cl tests\eddies.cpp
+  defines = $define_gpu
+build build\recycle.obj: cl tests\recycle.cpp
+build build\link.obj: cl tests\link.cpp
+build build\site.obj: cl tests\site.cpp
+build build\soil.obj: cl tests\soil.cpp
+
+build build\relief.exe: exe build\relief.obj | solvers
+build build\native.exe: exe build\native.obj | solvers
+build build\gpu.exe: exe build\gpu.obj | solvers
+build build\compare.exe: exe build\compare.obj | solvers
+build build\transport.exe: exe build\transport.obj | solvers
+build build\eddies.exe: exe build\eddies.obj | solvers
+build build\recycle.exe: exe build\recycle.obj | solvers
+build build\link.exe: exe build\link.obj | solvers
+build build\site.exe: exe build\site.obj | solvers
+build build\soil.exe: exe build\soil.obj | solvers
+
+build build\relief.ok: run build\relief.exe
+build build\native.ok: run build\native.exe
+build build\gpu.ok: run build\gpu.exe
+  pool = gpu
+build build\compare.ok: run build\compare.exe
+  pool = gpu
+build build\transport.ok: run build\transport.exe
+build build\eddies.ok: run build\eddies.exe
+  pool = gpu
+build build\recycle.ok: run build\recycle.exe
+build build\link.ok: run build\link.exe
+build build\soil.ok: run build\soil.exe
+build quick: phony build\relief.ok build\native.ok build\transport.ok build\eddies.ok build\recycle.ok build\link.ok build\soil.ok gpu_tests
+
+# The site builders have a 10-second deadline, so nothing else runs beside them.
+build build\site.ok: run build\site.exe || dll quick
+  pool = console
+build test: phony dll quick build\site.ok
+
+build relief: phony build\relief.ok
+build native: phony build\native.ok
+build transport: phony build\transport.ok
+build eddies: phony build\eddies.ok
+build recycle: phony build\recycle.ok
+build link: phony build\link.ok
+build soil: phony build\soil.ok
+build site: phony build\site.ok

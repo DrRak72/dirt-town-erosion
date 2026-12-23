@@ -24,7 +24,7 @@ struct Constants {
     float dx, dt, vdt, gdt, gdtn2, fastest, lim, band, pull, n2;
     UINT nudge, hasLoad, last, initialEnd;
 };
-static_assert(sizeof(Constants) == 64 && sizeof(Neighbors) == 28);
+static_assert(sizeof(Constants) == 64 && sizeof(Neighbors) == 32);
 
 struct TileBuffers {
     ComPtr<ID3D11Buffer> flow, flags, links, staging;

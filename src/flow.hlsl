@@ -34,7 +34,7 @@ static const int SR = 31;
 static const int MQ = 32;
 static const int MR = 33;
 static const int fields = 34;
-struct Neighbors { int left, right, up, down, northeast, southwest, southeast; };
+struct Neighbors { int left, right, up, down, northeast, southwest, southeast, northwest; };
 struct Slice {
     int pitch, end;
     float dx, dt, vdt, gdt, gdtn2, fastest, lim, band, pull, n2;

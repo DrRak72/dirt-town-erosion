@@ -254,6 +254,55 @@ void sparse(Gpu& gpu) {
     }
 }
 
+// Ankle-deep water crosses the grid at eight bearings with uneven mud and sand.
+// Water this shallow barely mixes, so the solvers have to narrow the plumes
+// themselves and read the corner cells of neighboring tiles to do it.
+void oblique(Gpu& gpu) {
+    Params p = defaults();
+    p.dx = .25f;
+    const float h = .1f, slope = .01f, speed = std::pow(h, 2.f / 3) * std::sqrt(slope / p.n2);
+    for (int bearing = 0; bearing < 8; ++bearing) {
+        const float a = (22.5f + 45 * bearing) * .01745329252f, u = std::cos(a), v = std::sin(a);
+        World cpu(45, 53), device(45, 53), other(45, 53);
+        for (auto* w : {&cpu, &device, &other}) {
+            for (int y = 0; y < w->rows; ++y)
+                for (int x = 0; x < w->cols; ++x) {
+                    const int i = w->at(y, x);
+                    w->f[Z][i] = 9 - slope * p.dx * (x * u + y * v);
+                    w->f[H][i] = h;
+                    w->f[Q][i] = x + 1 < w->cols ? h * speed * u : 0;
+                    w->f[R][i] = y + 1 < w->rows ? h * speed * v : 0;
+                    w->f[TE][i] = density * gravity * h * slope;
+                    w->f[S][i] = h * (.002f + .0004f * ((x * 5 + y * 3) % 7));
+                    w->f[M][i] = h * ((x / 5 + y / 6) % 2 ? .01f : 0.f);
+                }
+            w->mark();
+            w->prime();
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            advance(cpu, p, false);
+            CHECK(gpu.advance(device, p, false));
+            CHECK(device.steps == cpu.steps && device.live == cpu.live);
+            for (int field : {H, Q, R, S, M}) {
+                double diff = 0, scale = 0;
+                for (size_t i = 0; i < cpu.size(); ++i) {
+                    diff += std::abs(double(device.f[field][i]) - cpu.f[field][i]);
+                    scale += std::abs(cpu.f[field][i]);
+                }
+                if (diff > 5e-5 * scale) std::printf("Bearing %d, field %d, error %.3g of %.3g\n", bearing, field, diff, scale);
+                CHECK(diff <= 5e-5 * scale);
+            }
+        }
+#ifdef RAK_EROSION_CUDA
+        if (gpu.backend() == 1) continue;
+        Gpu cuda;
+        CHECK(cuda.open(1));
+        for (int pass = 0; pass < 2; ++pass) CHECK(cuda.advance(other, p, false));
+        for (int f = 0; f < COUNT; ++f) CHECK(!std::memcmp(other.f[f], device.f[f], device.size() * sizeof(float)));
+#endif
+    }
+}
+
 void exercise(int backend) {
     World empty(9, 7);
     Gpu gpu;
@@ -272,6 +321,7 @@ void exercise(int backend) {
     compare(gpu, .5f, false, true);
     retry(gpu, backend);
     compare(gpu, 1.f, false, false);
+    oblique(gpu);
     if (backend == 2) sparse(gpu);
 }
 

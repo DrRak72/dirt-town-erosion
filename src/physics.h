@@ -351,14 +351,41 @@ inline void carryDiagonally(World& w, int i) {
     const V norm2 = _mm256_fmadd_ps(ax, ax, _mm256_mul_ps(az, az));
     const V twiceProduct = _mm256_mul_ps(set(2), _mm256_mul_ps(ax, az));
     const V factor = _mm256_div_ps(norm2, _mm256_max_ps(set(1e-12f), twiceProduct));
+    // Half the smaller discharge can't cancel all the spread between the
+    // grid axis and the diagonal. The rest is spread across the weaker
+    // axis, so take it back there, one cell upstream.
+    const V major = _mm256_max_ps(ax, az), minor = _mm256_add_ps(common, common);
+    const V slope = _mm256_div_ps(minor, _mm256_max_ps(set(1e-12f), major));
+    const V rest = _mm256_mul_ps(common, _mm256_sub_ps(set(1), slope)), spread = _mm256_fmadd_ps(slope, slope, set(1));
+    const V spare = _mm256_mul_ps(set(.5f), _mm256_sub_ps(major, minor)), zLeads = _mm256_cmp_ps(az, ax, _CMP_GT_OQ);
     const auto turn = [&](const float* a, float* fx, float* fz, const float* mix) {
         const V wanted = _mm256_fnmadd_ps(factor, _mm256_load_ps(mix + i), quarter);
         const V diag = _mm256_min_ps(common, _mm256_max_ps(zero, wanted));
         const V here = _mm256_load_ps(a + i);
         const V fromX = _mm256_blendv_ps(_mm256_loadu_ps(a + i - 1), _mm256_loadu_ps(a + i + 1), x);
         const V fromZ = _mm256_blendv_ps(_mm256_load_ps(a + i - st), _mm256_load_ps(a + i + st), z);
-        const V dx = _mm256_mul_ps(diag, _mm256_sub_ps(fromZ, here));
-        const V dz = _mm256_mul_ps(diag, _mm256_sub_ps(fromX, here));
+        V dx = _mm256_mul_ps(diag, _mm256_sub_ps(fromZ, here));
+        V dz = _mm256_mul_ps(diag, _mm256_sub_ps(fromX, here));
+        const V sharpen = _mm256_max_ps(zero, _mm256_fnmadd_ps(spread, _mm256_load_ps(mix + i), rest));
+        if (!none(sharpen)) {
+            const V nw = _mm256_loadu_ps(a + i - st - 1), ne = _mm256_loadu_ps(a + i - st + 1);
+            const V sw = _mm256_loadu_ps(a + i + st - 1), se = _mm256_loadu_ps(a + i + st + 1);
+            const V top = _mm256_blendv_ps(nw, ne, x), bottom = _mm256_blendv_ps(sw, se, x);
+            const V behind = _mm256_blendv_ps(top, bottom, z);
+            const V ahead = _mm256_blendv_ps(_mm256_blendv_ps(bottom, top, z),
+                                             _mm256_blendv_ps(_mm256_blendv_ps(ne, nw, x), _mm256_blendv_ps(se, sw, x), z), zLeads);
+            const V from = _mm256_blendv_ps(fromX, fromZ, zLeads);
+            const V u = _mm256_sub_ps(from, behind), v = _mm256_sub_ps(ahead, from);
+            const V side = _mm256_and_ps(sign, u), au = _mm256_andnot_ps(sign, u), av = _mm256_xor_ps(side, v);
+            // Limit the slope so a sharp edge can't overshoot, then spend no
+            // more than this cell passes on from the cell upstream.
+            const V low = _mm256_min_ps(au, av), mean = _mm256_mul_ps(set(.5f), _mm256_add_ps(au, av));
+            const V size = _mm256_mul_ps(sharpen, _mm256_max_ps(zero, _mm256_min_ps(_mm256_add_ps(low, low), mean)));
+            const V change = _mm256_blendv_ps(_mm256_min_ps(size, _mm256_mul_ps(spare, from)),
+                                              _mm256_sub_ps(zero, _mm256_min_ps(size, _mm256_mul_ps(diag, from))), side);
+            dx = _mm256_add_ps(dx, _mm256_and_ps(zLeads, change));
+            dz = _mm256_add_ps(dz, _mm256_andnot_ps(zLeads, change));
+        }
         const auto update = [&](float* out, int d, V velocity, V change) {
             _mm256_store_ps(out, _mm256_add_ps(_mm256_load_ps(out), _mm256_blendv_ps(change, zero, velocity)));
             _mm256_storeu_ps(out - d, _mm256_sub_ps(_mm256_loadu_ps(out - d), _mm256_blendv_ps(zero, change, velocity)));

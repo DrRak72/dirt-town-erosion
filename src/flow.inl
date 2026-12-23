@@ -7,7 +7,8 @@ FLOW Neighbors neighbors(VIEW int i) {
     int ne = x != 7 ? a + 1 : (y ? r - 8 : b.northeast + 56);
     int sw = x ? d - 1 : (y != 7 ? l + 8 : b.southwest + 7);
     int se = x != 7 ? d + 1 : (y != 7 ? r + 8 : b.southeast);
-    Neighbors result = {l, r, a, d, ne, sw, se};
+    int nw = x ? a - 1 : (y ? l - 8 : b.northwest + 63);
+    Neighbors result = {l, r, a, d, ne, sw, se, nw};
     return result;
 }
 FLOW float upstream(float a, float b, float za, float zb, float v) {
@@ -151,12 +152,33 @@ KERNEL(flux) {
 FLOW float through(float a, float b) {
     return a > 0 ? fmaxf(0.f, fminf(a, b)) : fminf(0.f, fmaxf(a, b));
 }
+FLOW int corner(Neighbors n, bool west, bool north) {
+    return north ? (west ? n.northwest : n.northeast) : (west ? n.southwest : n.southeast);
+}
 FLOW void turn(VIEW Neighbors n, int i, int a, int fx, int fz, int mix, float x, float z, float sharedFlow,
-                                     float quarter, float factor) {
+                                     float quarter, float factor, float rest, float spread, float spare) {
     const float diag = fminf(sharedFlow, fmaxf(0.f, __fmaf_rn(-factor, v(mix, i), quarter)));
     if (diag == 0) return;
-    const float dx = diag * (v(a, z < 0 ? n.down : n.up) - v(a, i));
-    const float dz = diag * (v(a, x < 0 ? n.right : n.left) - v(a, i));
+    const float fromX = v(a, x < 0 ? n.right : n.left), fromZ = v(a, z < 0 ? n.down : n.up), here = v(a, i);
+    float dx = diag * (fromZ - here), dz = diag * (fromX - here);
+    const float sharpen = __fmaf_rn(-spread, v(mix, i), rest);
+    if (sharpen > 0) {
+        // Half the smaller discharge can't cancel all the spread between the
+        // grid axis and the diagonal. The rest is spread across the weaker
+        // axis, so take it back there, one cell upstream.
+        const bool steep = fabsf(z) > fabsf(x), west = !(x < 0), north = !(z < 0);
+        const float from = steep ? fromZ : fromX;
+        const float u = from - v(a, corner(n, west, north)), next = v(a, corner(n, west != steep, north == steep)) - from;
+        const float near = fabsf(u), far = u < 0 ? -next : next;
+        // Limit the slope so a sharp edge can't overshoot, then spend no
+        // more than this cell passes on from the cell upstream.
+        const float size = sharpen * fmaxf(0.f, fminf(2.f * fminf(near, far), .5f * (near + far)));
+        const float change = u < 0 ? -fminf(size, diag * from) : fminf(size, spare * from);
+        if (steep)
+            dx += change;
+        else
+            dz += change;
+    }
     // Each correction belongs to its upstream donor, so no two threads
     // update the same face. Positive and negative flow are exclusive.
     if (x < 0)
@@ -179,8 +201,10 @@ KERNEL(diagonal) {
     const float a = fabsf(x), b = fabsf(z), sharedFlow = .5f * fminf(a, b);
     if (sharedFlow == 0) return;
     const float quarter = .25f * (a + b), norm = __fmaf_rn(a, a, b * b), factor = divide(norm, fmaxf(1e-12f, 2.f * (a * b)));
-    turn(ARG n, i, C, SQ, SR, MIXS, x, z, sharedFlow, quarter, factor);
-    turn(ARG n, i, CM, MQ, MR, MIX, x, z, sharedFlow, quarter, factor);
+    const float slope = divide(2.f * sharedFlow, fmaxf(1e-12f, fmaxf(a, b)));
+    const float rest = sharedFlow * (1.f - slope), spread = __fmaf_rn(slope, slope, 1.f), spare = .5f * fabsf(a - b);
+    turn(ARG n, i, C, SQ, SR, MIXS, x, z, sharedFlow, quarter, factor, rest, spread, spare);
+    turn(ARG n, i, CM, MQ, MR, MIX, x, z, sharedFlow, quarter, factor, rest, spread, spare);
 }
 KERNEL(update) {
     INDEX;

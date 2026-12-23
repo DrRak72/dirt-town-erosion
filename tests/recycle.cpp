@@ -1,10 +1,12 @@
 // Checks that soil which leaves the map returns to its own river, without loss and without building a mound.
 #include "../src/recycle.h"
+#include <atomic>
 #include <cstdio>
+#include <thread>
 
 using namespace erosion;
 namespace {
-int failures{};
+std::atomic<int> failures{};
 #define CHECK(x) do { if (!(x)) { ++failures; std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x); } } while (0)
 
 constexpr float deep = 10;  // Depth of the gravel line under the original ground, in meters.
@@ -99,7 +101,11 @@ Shape shape(const Rivers& w) {
 void steady() {
     Rivers clean(200, 1), fed(200, 1);
     clean.feeding = false;
-    for (Rivers* w : {&clean, &fed}) w->spring(0, 4), w->start(), w->run(2400);
+    const auto wear = [](Rivers* w) { w->spring(0, 4), w->start(), w->run(2400); };
+    {
+        std::jthread other(wear, &clean);
+        wear(&fed);
+    }
     const auto a = shape(clean), b = shape(fed);
     const double middle = fed.lost();
     fed.run(1200);
@@ -165,10 +171,14 @@ void builtUp() {
 void carving() {
     Rivers clean(120, 1), fed(120, 1);
     clean.feeding = false;
-    for (Rivers* w : {&clean, &fed}) {
+    const auto wear = [](Rivers* w) {
         w->p = defaults(20);
         w->each([&](int i, int) { w->f[K][i] /= 500; });
         w->spring(0, 4), w->start(), w->run(2400);
+    };
+    {
+        std::jthread other(wear, &clean);
+        wear(&fed);
     }
     std::printf("  at speed 20, a clean river carves %.0f m3 in 40 minutes, and a fed one %.0f\n", clean.lost(), fed.lost());
     CHECK(clean.lost() > 50 && fed.lost() > .85 * clean.lost() && fed.recycler.returned > 0);
@@ -297,14 +307,11 @@ void stopping() {
 }  // namespace
 
 int main() {
-    steady();
-    builtUp();
-    carving();
-    ownRiver();
-    confluence();
-    levelSpring();
-    nearestFirst();
-    stopping();
+    {
+        std::vector<std::jthread> crew;
+        for (auto check : {steady, builtUp, carving, ownRiver, confluence, levelSpring, nearestFirst, stopping})
+            crew.emplace_back(check);
+    }
     std::puts(failures ? "recycle: FAILED" : "recycle: passed");
     return failures != 0;
 }
