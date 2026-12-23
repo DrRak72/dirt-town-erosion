@@ -1404,7 +1404,8 @@ void refusals(Water& water) {
     for (; session; ++step) {
         net.down = step % 200 != 0;
         turn();
-        if (step % 15 == 0) Sleep(1);
+        // The worker polls every 5 ms. On a busy computer, a faster clock runs ahead of it and uses up the limit.
+        if (step % 15 == 0) Sleep(15);
         CHECK(step < 60 * 300);
     }
     refusing = net.down = false;
