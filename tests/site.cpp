@@ -10,9 +10,6 @@
 #include <algorithm>
 #include <map>
 
-#include <timeapi.h>
-#pragma comment(lib, "winmm")
-
 using namespace erosion;
 #define CHECK(x) ((x) ? void() : (std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x), std::exit(1)))
 
@@ -1404,8 +1401,7 @@ void refusals(Water& water) {
     for (; session; ++step) {
         net.down = step % 200 != 0;
         turn();
-        // The worker polls every 5 ms. On a busy computer, a faster clock runs ahead of it and uses up the limit.
-        if (step % 15 == 0) Sleep(15);
+        if (step % 15 == 0) Sleep(1);
         CHECK(step < 60 * 300);
     }
     refusing = net.down = false;
@@ -1415,9 +1411,6 @@ void refusals(Water& water) {
 }
 
 int main(int count, char** words) {
-    // The game thread and the worker hand time to each other through short sleeps. At the default
-    // 15.6 ms timer, those sleeps take most of the run.
-    timeBeginPeriod(1);
     if (count < 2) {
         const auto start = [&](const char* mode) {
             return _popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r");
