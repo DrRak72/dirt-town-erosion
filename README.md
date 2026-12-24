@@ -314,6 +314,7 @@ These are approximate rules for a height field, and the mod speeds up bed change
 - The pit in front of a pillar reaches about half the depth that HEC-18 gives at speed 200, and a quarter at speed 20. HEC-18 is an upper bound for bridge design.
 - Stopping forces the soil to settle, and the excess that leaves an open river is an estimate.
 - Soil from the springs stands in for the hills upstream of the map. The amounts are estimates.
+- On the 1 m grid of the time lapse, a narrow new channel can turn in square corners.
 
 ## License
 
