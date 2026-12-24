@@ -44,6 +44,12 @@ KERNEL(start) {
     if (i >= PARAM.end) return;
     Neighbors n = neighbors(ARG i);
 #ifndef __CUDACC__
+    // These input planes stay fixed throughout the advance. Keep tile metadata
+    // separate from the wake bit, including while a dry tile sleeps.
+    if (asuint(v(SRC, i)) != 0 || asuint(v(LIFT, i)) != 0 || v(EDGE, i) > 0 || v(LEVEL, i) > -1e8f)
+        InterlockedOr(flags[2 * (params.pitch >> 6) + (i >> 6)], tileBoundary);
+    if (asuint(v(ROLLX, i)) != 0 || asuint(v(ROLLZ, i)) != 0)
+        InterlockedOr(flags[2 * (params.pitch >> 6) + (i >> 6)], tileRoll);
     // Only skip initially empty tiles with zero velocities and load.
     // Keep trace depths, sources, imposed levels and nudges live.
     if (v(H, i) != 0 || v(Q, i) != 0 || v(R, i) != 0 || v(S, i) != 0 || v(M, i) != 0 ||
@@ -147,8 +153,14 @@ KERNEL(budget) {
 FLOW void faceFlux(VIEW int i, int j, int q, int u, int sand, int mud, float roll) {
     int donor = v(q, i) < 0 ? j : i;
     float f = v(q, i) * v(KEEP, donor);
-    v(q, i) = f;
-    v(u, i) *= v(KEEP, donor);
+#ifndef __CUDACC__
+    // Keep the existing flow and velocity if the donor needs no limiting.
+    [branch] if (v(KEEP, donor) != 1.f)
+#endif
+    {
+        v(q, i) = f;
+        v(u, i) *= v(KEEP, donor);
+    }
     v(sand, i) = __fmaf_rn(f, v(C, donor), roll * v(S, roll < 0 ? j : i));
     v(mud, i) = f * v(CM, donor);
 }
@@ -159,9 +171,18 @@ KERNEL(flux) {
     if (!flags[snapshot(i)]) return;
 #endif
     const Neighbors n = neighbors(ARG i);
+#ifndef __CUDACC__
+    float rx = 0, rz = 0;
+    [branch] if (flags[snapshot(i)] & tileRoll) {
+        rx = v(ROLLX, i);
+        rz = v(ROLLZ, i);
+    }
+#else
+    const float rx = v(ROLLX, i), rz = v(ROLLZ, i);
+#endif
     const bool moving = v(Q, i) != 0 || v(R, i) != 0;
-    faceFlux(ARG i, n.right, Q, VX, SQ, MQ, moving ? v(ROLLX, i) : 0.f);
-    faceFlux(ARG i, n.down, R, VZ, SR, MR, moving ? v(ROLLZ, i) : 0.f);
+    faceFlux(ARG i, n.right, Q, VX, SQ, MQ, moving ? rx : 0.f);
+    faceFlux(ARG i, n.down, R, VZ, SR, MR, moving ? rz : 0.f);
 }
 FLOW float through(float a, float b) {
     return a > 0 ? fmaxf(0.f, fminf(a, b)) : fminf(0.f, fmaxf(a, b));
@@ -193,6 +214,10 @@ FLOW void turn(VIEW Neighbors n, int i, int a, int fx, int fz, int mix, float x,
         else
             dz += change;
     }
+#ifndef __CUDACC__
+    // Avoid reading and rewriting both sediment faces for an exactly zero correction.
+    [branch] if (dx == 0 && dz == 0) return;
+#endif
     // Each correction belongs to its upstream donor, so no two threads
     // update the same face. Positive and negative flow are exclusive.
     if (x < 0)
@@ -231,15 +256,25 @@ KERNEL(update) {
     }
 #endif
     Neighbors n = neighbors(ARG i);
-    const float dv = (__fmaf_rn(PARAM.dx, v(SRC, i), v(Q, n.left)) + v(R, n.up)) - (v(Q, i) + v(R, i));
+#ifndef __CUDACC__
+    float src = 0, lift = 0, e = 0, lv = -1e9f;
+    [branch] if (flags[snapshot(i)] & tileBoundary) {
+        src = v(SRC, i);
+        lift = v(LIFT, i);
+        e = v(EDGE, i);
+        lv = v(LEVEL, i);
+    }
+#else
+    const float src = v(SRC, i), lift = v(LIFT, i), e = v(EDGE, i), lv = v(LEVEL, i);
+#endif
+    const float dv = (__fmaf_rn(PARAM.dx, src, v(Q, n.left)) + v(R, n.up)) - (v(Q, i) + v(R, i));
     const float ds = (v(SQ, n.left) + v(SR, n.up)) - (v(SQ, i) + v(SR, i));
     const float dm = (v(MQ, n.left) + v(MR, n.up)) - (v(MQ, i) + v(MR, i));
     float h = __fmaf_rn(PARAM.vdt, dv, v(H, i)), sand = fmaxf(0.f, __fmaf_rn(PARAM.vdt, ds, v(S, i))),
           mud = fmaxf(0.f, __fmaf_rn(PARAM.vdt, dm, v(M, i)));
-    const float lift = v(LIFT, i), error = (v(TARGET, i) - lift) - h;
+    const float error = (v(TARGET, i) - lift) - h;
     if (PARAM.nudge && fabsf(error) > PARAM.band) h += error * PARAM.pull;
     h = fmaxf(0.f, h);
-    const float e = v(EDGE, i), lv = v(LEVEL, i);
     if (e > 0 || lv > -1e8f) {
         const float full = h + lift;
         float lose = 0;
