@@ -165,7 +165,7 @@ inline void refresh(World& w, bool nudge) {
             uint8_t& was = w.live[by * w.bc + bx];
             if (was && !on)
                 for (int y = 0; y < 8; y++)
-                    for (int k : { Q, R, SQ, SR, MQ, MR, TAU, KT, FALL, TE, DS, DM, DDEP, DDS, EDDY, GAP, DROP, SPIN, ROUGH, PUSHX, PUSHZ, DRAGX, DRAGZ, STIR, ROLLX, ROLLZ, SWEEP }) std::memset(w.f[k] + w.at(by * 8 + y, bx * 8), 0, 32);
+                    for (int k : { Q, R, SQ, SR, MQ, MR, TAU, KT, FALL, TE, DS, DM, DDEP, DDS, EDDY, GAP, DROP, FEED, SPARE, SPIN, ROUGH, PUSHX, PUSHZ, DRAGX, DRAGZ, STIR, ROLLX, ROLLZ, SWEEP }) std::memset(w.f[k] + w.at(by * 8 + y, bx * 8), 0, 32);
             was = on;
             if (on && !wet[(by + 1) * (w.bc + 2) + bx + 1]) w.front.push_back(by * w.bc + bx);
         }
@@ -604,7 +604,7 @@ inline void flow(World& w, const Params& p, float seconds, bool nudge) {
 // How much soil the water can carry, as a share of its volume. The mean flow carries up to `cmax`. Turbulence lifts more,
 // at the same rate per pascal, up to four times `cmax` (20% by volume, where flow turns hyperconcentrated).
 inline float capacity(const World& w, const Params& p, int i) {
-    const float tau = std::min(w.f[TAU][i], w.f[TE][i]), extra = w.f[TE][i] - tau;
+    const float tau = std::min(w.f[TAU][i], w.f[TE][i]), extra = w.f[TE][i] - tau + w.f[SPARE][i];
     return p.cmax * (std::clamp((tau - 1) / p.taufull, 0.f, 1.f) + std::min(extra / p.taufull, 3.f));
 }
 inline float room(const World& w, const Params& p, int i) {

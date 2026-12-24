@@ -34,6 +34,8 @@ enum { H, Z, Q, R, SRC, LEVEL, S, ACC, DEP, LAG, ZMIN, K, TC, MIX, EDGE, OUT_, S
        EDDY,   // Turbulence from eddies behind drops, hydraulic jumps, and seams between currents (m2/s2).
        GAP,    // Height of the main current's lower edge over the bed behind a drop. Under 0 once it has landed.
        DROP,   // Height of that drop in meters.
+       FEED,   // The flow that feeds those eddies where they start, in m2/s.
+       SPARE,  // The eddies' force that lifts soil but can't deepen the bed, in pascals. TE leaves it out.
        SPIN,   // Strength of the spiral flow: depth over bend radius, positive in left turns.
        ROUGH,  // Drag of the bed against the reference, less 1.
        PUSHX, PUSHZ,  // The spiral's push on the current at each face, as meters of head.

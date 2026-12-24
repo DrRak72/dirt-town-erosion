@@ -173,6 +173,11 @@ inline constexpr float steep = .18f;      // On falls from 10 to 17 degrees the 
 inline constexpr float sheer = .30f;      // and on steeper ones all of it (Lefebvre and Cisneros 2023, Broekema and others).
 inline constexpr float lee = .0135f;
 inline constexpr float recovered = 20;    // Drop heights downstream where the current is back to normal.
+// Eddies help the current dig until the pool is as deep as the water would be at the critical speed over 1 + 3r (Dietz
+// 1969), where r is the relative turbulence, up to 0.4 next to a structure. So eddies multiply the force of the flow that
+// feeds them, spread over the depth of the pool, by at most (1 + 3r) squared. Water that only circles in the pool doesn't
+// count. Without this limit, a deep pool keeps the eddies of a jump alive, and they dig without end.
+inline constexpr float amplify = 2.2f * 2.2f - 1;
 // A seam between fast and slow water rolls up into eddies. In simulations that resolve them, they make the force on the
 // bed swing by a fifth of the current's own where the two sides differ by three quarters of its speed (Cheng and
 // Constantinescu 2021). Bed friction kills the eddies of a weak seam (Chu and Babarutsi 1988). Only the difference across
@@ -265,7 +270,7 @@ inline float impact(World& w, const Params& p, int i, const float* ux, const flo
 inline void turbulence(World& w, const Params& p) {
     const int st = w.stride, nb[4] = { -1, 1, -st, st };
     const float *h = w.f[H], *q = w.f[Q], *r = w.f[R], *tau = w.f[TAU];
-    float *kt = w.f[KT], *fall = w.f[FALL], *te = w.f[TE], *eddy = w.f[EDDY], *gap = w.f[GAP], *drop = w.f[DROP], *spin = w.f[SPIN];
+    float *kt = w.f[KT], *fall = w.f[FALL], *te = w.f[TE], *eddy = w.f[EDDY], *gap = w.f[GAP], *drop = w.f[DROP], *feed = w.f[FEED], *spare = w.f[SPARE], *spin = w.f[SPIN];
     // The bed step's work arrays are free here: the velocity in the middle of each cell, the eddies that start there, and
     // the bend.
     float *ux = w.f[DS], *uz = w.f[DM], *seams = w.f[DDEP], *bends = w.f[DDS];
@@ -319,13 +324,14 @@ inline void turbulence(World& w, const Params& p) {
         }
     });
     const auto update = [&](int i) {
-        if (!deep(i) || w.bed(i) > 1e5f) { kt[i] = fall[i] = eddy[i] = gap[i] = drop[i] = spin[i] = 0; return; }
+        if (!deep(i) || w.bed(i) > 1e5f) { kt[i] = fall[i] = eddy[i] = gap[i] = drop[i] = feed[i] = spin[i] = 0; return; }
         const float in[4] = { q[i - 1], -q[i], r[i - st], -r[i] };  // Flow into this cell through each face.
         const float a = std::abs(q[i] + q[i - 1]), b = std::abs(r[i] + r[i - st]);
         // A diagonal current crosses two faces for each cell's width that it travels.
         const float path = a + b > 0 ? p.dx * std::sqrt(a * a + b * b) / (a + b) : p.dx;
         const float here = w.bed(i), u2 = ux[i] * ux[i] + uz[i] * uz[i];
         float through = 0, out = 0, energy = 0, weighted = 0, carried = 0, height = 0, edge = 0, turning = 0;
+        float stirred = 0, fed = 0;  // The energy that arrives or starts here, and the same times the flow that feeds it.
         for (int k = 0; k < 4; ++k) {
             if (in[k] <= 0) { out -= in[k]; continue; }
             through += in[k];
@@ -350,13 +356,16 @@ inline void turbulence(World& w, const Params& p) {
                 // A hydraulic jump. Losses and gains both count, so that ripples in the speed cancel.
                 const float drag = 1 + (k < 2 ? w.f[DRAGX] : w.f[DRAGZ])[k == 0 ? i - 1 : k == 2 ? i - st : i];
                 const float lost = sink + (v2 - u2) / (2 * gravity) - p.n2 * drag * v2 / (h[j] * std::cbrt(h[j])) * path;
-                carried += roller * gravity * in[k] * lost;
+                const float e = roller * gravity * in[k] * lost;
+                carried += e;
+                if (e > 0) stirred += e, fed += e * flux(j);
             }
             const float away = drop[j] > 0 ? std::max(0.f, -gap[j]) * reattach : 0;  // Travel since the current came back down.
             // The Scour Manual's decay, one cell at a time: energy ~ (1 + away / (6.67 depths))^-1.08. Behind a jump,
             // the energy falls by a factor of e every 4.5 depths.
             const float reach = (drop[j] > 0 ? 6.67f : 4.9f) * std::max(h[j], .05f);
-            carried += in[k] * eddy[j] * (drop[j] > 0 && gap[j] > 0 ? 1 : fade(1.08f * path / (reach + away)));
+            const float left = in[k] * eddy[j] * (drop[j] > 0 && gap[j] > 0 ? 1 : fade(1.08f * path / (reach + away)));
+            carried += left, stirred += left, fed += left * feed[j];
             // The height of the current's lower edge over the bed. It starts at a steep drop and follows the bed after that.
             const float fresh = step * (1 - dive) * std::clamp((step / path - steep) / (sheer - steep), 0.f, 1.f);
             const bool open = gap[j] > 0, starts = !open && fresh > .3f * drop[j];
@@ -375,7 +384,8 @@ inline void turbulence(World& w, const Params& p) {
                 // The speed over the edge sets the eddies. A low sill can't stir more energy than its drag supplies.
                 const float over = std::sqrt(u2) * h[i] / std::max(h[i] - d, .2f * h[i]);
                 const float low = std::min(1.f, square(d / (.21f * h[i])));
-                carried = std::max(carried, through * lee * over * over * low);
+                const float e = through * lee * over * over * low;
+                if (e > carried) carried = stirred = e, fed = e * flux(i);
             }
             g -= path / reattach;
             if (!(d > .05f) || g < d * (1 - recovered / reattach)) g = d = 0;
@@ -383,6 +393,7 @@ inline void turbulence(World& w, const Params& p) {
         gap[i] = g, drop[i] = d;
         const float e = std::max(carried / std::max({ through, out, 1e-4f }), seams[i]);
         eddy[i] = e > 1e-9f ? e : 0;
+        feed[i] = eddy[i] == 0 ? 0 : e > seams[i] ? fed / stirred : flux(i);
         const float alpha = friction(w, p, i);
         const float keep = fade(path * 2 * karman * karman * alpha / ((1 - 2 * alpha) * h[i]));
         const float s = through > 1e-6f ? turning / through * keep + bends[i] * (1 - keep) : bends[i];
@@ -401,6 +412,7 @@ inline void turbulence(World& w, const Params& p) {
         }, turn, 2);
     rows([&](int start) {
         for (int i = start; i < start + 8; ++i) {
+            spare[i] = 0;
             if (!deep(i)) { te[i] = tau[i]; continue; }
             float t = tau[i], open = 1;
             if (drop[i] > 0) {
@@ -416,10 +428,13 @@ inline void turbulence(World& w, const Params& p) {
                 t += bedShare * density * kt[i] * std::clamp(1 - h[i] / pool, 0.f, 1.f);
             }
             // Under the edge's own eddy the bed is sheltered from its turbulence, but not from a seam or an obstacle here.
-            t += bedShare * density * std::max(eddy[i] * open, seams[i]);
+            const float speed = std::min(feed[i], flux(i)) / h[i];
+            const float most = amplify * density * gravity * p.n2 * (1 + w.f[ROUGH][i]) * speed * speed / std::cbrt(h[i]);
+            const float whole = bedShare * density * std::max(eddy[i] * open, seams[i]), digs = std::max(std::min(whole, most), bedShare * density * seams[i]);
+            t += digs;
             const float across = slant(w, p, i);
-            t *= std::sqrt(1 + across * across);
-            te[i] = t;
+            const float slanted = std::sqrt(1 + across * across);
+            te[i] = t * slanted, spare[i] = (whole - digs) * slanted;
         }
     });
     // The spiral carries fast water toward the outer bank. Delft3D-FLOW equations 9.149 to 9.155: the stress that moves

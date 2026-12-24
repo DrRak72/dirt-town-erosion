@@ -140,6 +140,29 @@ void jump() {
     CHECK(froude > 1.4f && energy > .001f * ahead * ahead && energy < .02f * ahead * ahead);
 }
 
+// Fast water that runs down a rock slope into a pool digs the soil at the foot, but not without end. Hoffmans and Verheij
+// (2011, equation 28) fitted the final depth of such pools in 125 experiments. With 1 mm sand, it is 4 sqrt(q (u1 - u2) / g)
+// below the first bed. At speed 10,000, a pool gets there within two minutes.
+void pool() {
+    const int rows = 200, cols = 24, foot = 72;
+    const float flow = 2, water = 2.6f;
+    Flume w(rows, cols, flow / (4 * dx), 0, 10000, [&](int y, int x) { return x < 4 || x >= cols - 4 ? wall : 14 + (y < foot ? .25f * (foot - y) * dx : 0); });
+    w.each([&](int i, int y, int) { if (y == rows - 1 && w.f[Z][i] < wall) w.f[EDGE][i] = -1, w.f[LEVEL][i] = 14 + water; });
+    w.settleFlow(200);
+    float ahead = 0;
+    for (int y = 20; y < rows - 20; ++y) ahead = std::max(ahead, w.speed(w.at(y, cols / 2)));
+    const float measured = 4 * std::sqrt(flow * (ahead - w.speed(w.at(rows - 20, cols / 2))) / gravity);
+    w.each([&](int i, int y, int) {
+        if (w.f[Z][i] < wall && y >= foot) w.f[K][i] = w.p.kdep, w.f[TC][i] = 3.3f, w.f[SAND][i] = .25f, w.f[ZMIN][i] = w.f[Z][i] - 20;
+    });
+    w.wear(120);
+    float deepest = 0;
+    w.each([&](int i, int, int) { if (w.start[i] < wall) deepest = std::max(deepest, -w.change(i)); });
+    std::printf("  water at %.1f m/s digs a pool %.1f m below the bed, measured pools %.1f m\n", ahead, deepest, measured);
+    CHECK(ahead > 6 && deepest > .5f * measured && deepest < 1.4f * measured);
+    CHECK(std::abs(w.error()) < .01);
+}
+
 // A pillar 1 m wide. On a flat bed, the force at its nose is up to 4.14 times the current's (HEC-18, equation 7.39). The
 // hole that it digs is deepest at the nose. The design equation (7.1) is an upper bound for its depth. Sand keeps sliding
 // into the hole and washing out of it, so take the mean depth over 10 minutes.
@@ -432,7 +455,7 @@ void gpuWater(int backend) {
 int main() {
     {
         std::vector<std::jthread> crew;
-        for (auto check : {gusts, roughness, slot, drownedDrop, jump, pillar, bend, straight, whirls, drownedFace})
+        for (auto check : {gusts, roughness, slot, drownedDrop, jump, pool, pillar, bend, straight, whirls, drownedFace})
             crew.emplace_back(check);
         crew.emplace_back(shelf, .01f, 1.6f), crew.emplace_back(shelf, .002f, 1.4f);
     }

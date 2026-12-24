@@ -158,7 +158,7 @@ void compare(Gpu& gpu, float dx, bool flood, bool nudge) {
     CHECK(device.measured == nudge && device.flowMs == gpu.lastMs);
     CHECK(device.live == cpu.live);
     if (flood) CHECK(device.use.size() > initial);
-    for (int field : {H, HE, Q, R, S, M, OUT_, OUT_REM, TAU, KT, FALL, TE, EDDY, GAP, DROP, SPIN, ROUGH, PUSHX, PUSHZ, DRAGX, DRAGZ, STIR, ROLLX, ROLLZ}) {
+    for (int field : {H, HE, Q, R, S, M, OUT_, OUT_REM, TAU, KT, FALL, TE, EDDY, GAP, DROP, FEED, SPARE, SPIN, ROUGH, PUSHX, PUSHZ, DRAGX, DRAGZ, STIR, ROLLX, ROLLZ}) {
         double diff = 0, scale = 0;
         for (size_t i = 0; i < cpu.size(); ++i) {
             CHECK(std::isfinite(device.f[field][i]));
