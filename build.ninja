@@ -25,8 +25,8 @@ rule direct
   command = cmd /d /c direct.bat build
   description = Compile the DirectCompute solver
 rule cuda
-  command = cmd /d /c cuda.bat $out
-  description = Compile the CUDA solver
+  command = cmd /d /c cuda.bat $source $out
+  description = Compile $source
 rule run
   command = cmd /d /c "$in && echo passed > $out"
   description = Run $in
@@ -34,6 +34,9 @@ rule run
 
 build build\direct.obj: direct | direct.bat src/direct.cpp src/gpu.h src/physics.h src/eddies.h src/world.h src/budget.h src/flow.hlsl src/flow.inl
 build build\flow_cuda.obj: cuda | cuda.bat src/gpu.cu src/gpu.h src/flow.inl
+  source = src\gpu.cu
+build build\lapse_cuda.obj: cuda | cuda.bat src/lapse.cu src/lapse.h src/lapse_water.inl src/lapse_springs.inl src/lapse_bed.inl src/flow.inl src/gpu.h src/world.h
+  source = src\lapse.cu
 
 build build\rak_erosion.obj: cl src\rak_erosion.cpp
   defines = /DNDEBUG $define_gpu
@@ -47,23 +50,29 @@ build build\gpu.obj: cl tests\gpu.cpp
   defines = $define_gpu
 build build\compare.obj: cl tests\compare.cpp
   defines = $define_gpu
+build build\lapse.obj: cl tests\lapse.cpp
+  defines = $define_gpu
 build build\transport.obj: cl tests\transport.cpp
 build build\eddies.obj: cl tests\eddies.cpp
   defines = $define_gpu
 build build\recycle.obj: cl tests\recycle.cpp
 build build\link.obj: cl tests\link.cpp
 build build\site.obj: cl tests\site.cpp
+build build\site_lapse.obj: cl tests\site.cpp
+  defines = $define_gpu
 build build\soil.obj: cl tests\soil.cpp
 
 build build\relief.exe: exe build\relief.obj | solvers
 build build\native.exe: exe build\native.obj | solvers
 build build\gpu.exe: exe build\gpu.obj | solvers
 build build\compare.exe: exe build\compare.obj | solvers
+build build\lapse.exe: exe build\lapse.obj | solvers
 build build\transport.exe: exe build\transport.obj | solvers
 build build\eddies.exe: exe build\eddies.obj | solvers
 build build\recycle.exe: exe build\recycle.obj | solvers
 build build\link.exe: exe build\link.obj | solvers
 build build\site.exe: exe build\site.obj | solvers
+build build\site_lapse.exe: exe build\site_lapse.obj | solvers
 build build\soil.exe: exe build\soil.obj | solvers
 
 build build\relief.ok: run build\relief.exe
@@ -71,6 +80,10 @@ build build\native.ok: run build\native.exe
 build build\gpu.ok: run build\gpu.exe
   pool = gpu
 build build\compare.ok: run build\compare.exe
+  pool = gpu
+build build\lapse.ok: run build\lapse.exe
+  pool = gpu
+build build\site_lapse.ok: run build\site_lapse.exe
   pool = gpu
 build build\transport.ok: run build\transport.exe
 build build\eddies.ok: run build\eddies.exe
@@ -92,4 +105,6 @@ build eddies: phony build\eddies.ok
 build recycle: phony build\recycle.ok
 build link: phony build\link.ok
 build soil: phony build\soil.ok
+build lapse: phony build\lapse.ok
+build site_lapse: phony build\site_lapse.ok
 build site: phony build\site.ok

@@ -22,10 +22,10 @@ if not defined EROSION_CPU (
     set "TESTS=build\gpu.ok"
 )
 if defined GPU if exist "%CUDA_PATH%\bin\nvcc.exe" if not defined EROSION_DIRECT_ONLY (
-    set "GPU=%GPU% build\flow_cuda.obj"
+    set "GPU=%GPU% build\flow_cuda.obj build\lapse_cuda.obj"
     set "LIBS=%LIBS% "%CUDA_PATH%\lib\x64\cudart_static.lib""
     set "DEFINES=%DEFINES% /DRAK_EROSION_CUDA"
-    set "TESTS=%TESTS% build\compare.ok"
+    set "TESTS=%TESTS% build\compare.ok build\lapse.ok build\site_lapse.ok"
 )
 rem A phony target needs an input, or Ninja treats it as always out of date.
 > build\config.ninja (

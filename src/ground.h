@@ -303,6 +303,7 @@ struct Ground {
         if (native) return changeColumn(r, c, amount, shape, wrote, written, lostContact);
         const auto& g = surface.grid;
         const auto* depth = reinterpret_cast<const float*>(surface.terrain.depths);
+        const bool own = !std::isnan(shape.surface), flooded = own && shape.surface < INFINITY;
         Patch p;
         for (int y = 0; y < 6; ++y)
             for (int x = 0; x < 6; ++x) {
@@ -310,9 +311,11 @@ struct Ground {
                 p.rise[y][x] = offMap;
                 if (z < 0 || z >= g.h || q < 0 || q >= g.w) continue;
                 const size_t id = size_t(z) * g.w + q;
-                if (shape.bank && shape.contact(x, y) && depth[id] > damp && depth[id] < 1e4f)
-                    p.touch(x - 1, y - 1, g.size);
                 const float h = column[id].height();
+                const bool ring = x == 0 || x == 5 || y == 0 || y == 5;
+                if (shape.bank && shape.contact(x, y) &&
+                    (own ? ring || (flooded && shape.surface - h > damp) : depth[id] > damp && depth[id] < 1e4f))
+                    p.touch(x - 1, y - 1, g.size);
                 // Deposition fills local hollows. Bank retreat follows the change
                 // in height relative to the original surface.
                 p.rise[y][x] = amount > 0 ? h : h - (*original)[id];
@@ -338,6 +341,16 @@ struct Ground {
         else if (amount > 0 && amount <= .02f && std::isfinite(last.covered)) {
             p.level = last.covered;
             p.wetted = 0xffff;
+        }
+        if (own) {
+            // The solver's water covers the bed that it cut. Where it left soil dry, any column can take the change.
+            float top = -INFINITY;
+            for (int i = 0; i < 16; ++i)
+                if (p.open[i]) top = std::max(top, before[i].height());
+            p.wetted = 0xffff;
+            p.level = flooded ? shape.surface : top + std::abs(amount) + thin;
+            for (int i = 0; i < 16; ++i)
+                p.depth[i] = flooded && p.open[i] ? std::max(amount < 0 ? .05f : 0.f, shape.surface - before[i].height()) : 0;
         }
         auto& block = moved[size_t(r / 8) * g.blocks + c / 8];
         if (block.empty()) block.resize(1024);

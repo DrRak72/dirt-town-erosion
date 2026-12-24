@@ -12,6 +12,9 @@ struct Relief {
     uint8_t failurePath{};
     float shear{};           // Stress on the exposed soil in pascals.
     float limit{INFINITY};   // Maximum rise per column in this pass.
+    // The level of the solver's own water, which can lie under the game's old bed, or infinity where the solver has none.
+    // Not a number: the writer uses the game's water.
+    float surface{NAN};
 
     // A tall deposit can slump into the neighboring block before its turn.
     // Add at most 15 cm across a 25 cm column. Leave some room to shape the bed.
@@ -58,6 +61,10 @@ struct Relief {
         bank = 0;
         failurePath = native && layer < 0 && !w.failurePath.empty() ? w.failurePath[i] : 0;
         shear = std::max(w.f[PEAK][i], w.f[TE][i]);
+        if (w.leads) {
+            surface = w.f[H][i] > .002f ? w.bed(i) + w.f[H][i] : INFINITY;
+            shear = std::max(shear, 2 * w.f[TC][i]);  // The solver already moved the soil on top. Only firmer soil can refuse.
+        }
         float faceX = 0, faceZ = 0;
         if (layer < 0 && contactDepth(w, i) <= .05f) {
             // A current can wear down a bank from several directions. Favor

@@ -9,6 +9,7 @@ namespace erosion {
 // Withdraw the unearned sediment from the source and its immediate receivers first.
 struct SedimentBudget {
     double refused{}, owed{};  // Sums of depth over cells. Multiply by cell area for volume.
+    double times{1};           // Bed that each unit of soil in the water stands for. A time lapse multiplies the bed's changes.
 
     void limit(World& w, int i, float available) {
         float& acc = w.f[ACC][i];
@@ -16,6 +17,7 @@ struct SedimentBudget {
         double amount = -double(acc) - available;
         refused += amount;
         acc = -available;
+        amount /= times;
         const auto debit = [&](int j, double share) {
             for (int f : {S, M}) {
                 float& mass = w.f[f][j];

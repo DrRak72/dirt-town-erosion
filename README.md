@@ -4,14 +4,14 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.8.9 stops rivers from digging too deep at speeds over 200. At those speeds the water can hold up to 50 times as much soil. In 0.8.8 nearly all of that soil came out of the riverbed and stayed in the water. In an offline run of Valley at speed 10,000, 0.8.8 cut 102,968 m³ in 20 minutes and settled 3,110, which left the riverbed 2.1 m lower on average. 0.8.9 cuts 27,612 m³ and settles 22,872, and the riverbed's average height changes by less than 10 cm. Rivers still dig pools and build bars. At speeds of 200 or less, nothing changes. Everything else works as it did in [0.8.8](https://github.com/DrRak72/dirt-town-erosion/releases/tag/v0.8.8). Thanks to phiresky for the [DirectCompute changes](https://github.com/DrRak72/dirt-town-erosion/pull/2) in 0.8.8, and for [earlier improvements](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing on AMD and Intel GPUs.
+Version 0.9.0 adds a time lapse for NVIDIA cards, and makes speed a true time scale there. The graphics card computes both the water and the riverbed, so the water speeds up along with the digging. A river that ages one day at speed 100 ends up close to one that ages a day in real time. The time lapse works on a 1 m grid. AMD, Intel, and other GPUs keep the 25 cm solver, which speeds up only the bed. Thanks to phiresky for the [DirectCompute changes](https://github.com/DrRak72/dirt-town-erosion/pull/2) in 0.8.8, and for [earlier improvements](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes.
 
 ## What you need
 
 - Dirt Town, Steam build `27535554` (game ID `8bc760ee0dcf`). The mod stays inactive on any other build.
 - [Dirt Town Mod Loader](https://github.com/veilednet/DirtTownModLoader/releases) 4.1.0 or later, which supports that build. I developed the mod on 4.0.6 with a patch for the build and haven't tested it on 4.1.
 - A CPU with AVX2.
-- An optional GPU for the 25 cm solver. DirectCompute needs Direct3D 11 (feature level 11.0) and double precision. The CUDA build tries CUDA first, then DirectCompute. Both builds can fall back to the 1 m CPU solver.
+- An optional GPU. The time lapse needs an NVIDIA GeForce RTX 30 series card or newer. For the 25 cm solver, DirectCompute needs Direct3D 11 (feature level 11.0) and double precision. The CUDA build tries the time lapse first, then the 25 cm solver on CUDA and on DirectCompute. Both builds can fall back to the 1 m CPU solver.
 
 ## Install
 
@@ -70,22 +70,31 @@ The first comparison measures the cost of surveying and simulating. The second e
 
 ### Speed
 
-The key and the speed are in `mod_configs\rak_erosion.ini`. You can also install [Mod Settings](https://github.com/DrRak72/dirt-town-mod-settings), press **Control+Insert** in a match, and pick **RakErosion**.
+The key and the speed are in `mod_configs\rak_erosion.ini`. You can also install [Mod Settings](https://github.com/DrRak72/dirt-town-mod-settings), press **Control+Insert** in a match, and pick **RakErosion**. Speed goes from 1 to 10,000, and the default is 100.
 
-| Speed | What you get |
-| --- | --- |
-| 1 | An estimate of real field rates. This is the closest to natural time. |
-| 20 (default) | Beds and banks change faster, but sand and mud still settle at their usual rates. |
-| 200 | The top of the normal carrying capacity. |
-| 201 to 10,000 | Time lapse. Each grain counts for more soil as you go up, 50 times as much at 10,000. |
+In the time lapse, speed is how many times faster than in real time the river ages. While it runs, a card shows the river's age in days and the speed that it reaches. To hide the card, turn off `river clock`.
 
-Speed changes how much the water erodes and how much it can carry. The game still runs water and gravity in real time, so at high speeds the channel can change before the water catches up. Don't read the number as years.
+| Speed | A river day takes | How it works |
+| --- | --- | --- |
+| 1 | 24 hours | Real time. |
+| 100 (default) | 14 minutes | The water runs 100 times faster. The physics is the same as in real time. |
+| 250 | 6 minutes | The fastest speed at which only the water speeds up. |
+| 1,000 | 86 seconds | The water runs 200 times faster, and each pass changes the bed 5 times as much. |
+| 5,000 | 17 seconds | The water runs 500 times faster, and each pass changes the bed 10 times as much. |
 
-At speeds over 200, it takes far more soil to fill the water than a real river carries. The mod lends the water the extra soil, so your riverbed doesn't pay for it. At 10,000, the riverbed supplies 2% of what's in the water. When the water clears, only that share settles as new ground. Borrowed soil that flows off the map comes out of the soil that waits for the springs. The log leaves borrowed soil out of the amount in the water.
+A river changes the most in its first two days. On a map that nobody has changed, the bed takes one step slower for that long, which keeps the river on its course.
+
+The graphics card, the frame rate, or the game's terrain can hold a fast river back. When that happens, the river skips time and never erosion. It ages more slowly than you asked, but it takes the same course. On an RTX 3080 Ti, the first day of Valley at 5,000 took 26 seconds, because the game needs time to take all of the changes. Maps with more water reach lower speeds: Stonefall reached about 900 and Quackistan about 230.
+
+With the other solvers, speed changes only how fast the water erodes and how much soil it can carry. The game runs the water in real time, so at high speeds the channel can change before the water catches up. Don't read that speed as time. Above 200 the mod also lends the water extra soil, because a real river couldn't carry enough. The log leaves borrowed soil out of the amount in the water.
+
+To use the 25 cm solver on an NVIDIA card, set `time lapse = 0`. It applies the next time you start erosion.
 
 ### What happens when you stop
 
-Sand and mud settle wherever the water has carried them. Soil that the mod lent to the water at a high speed disappears first. The rest can still be more than the channel has room for, so the mod normally deposits up to half the water depth, or the unscaled share of the load if that's larger. Slowing down right before you stop doesn't change that for soil that's already in the water.
+In a time lapse, the mod writes the rest of the riverbed, and the soil in the water leaves with the water. At high speeds that takes 10 seconds or more.
+
+With the other solvers, sand and mud settle wherever the water has carried them. Soil that the mod lent to the water at a high speed disappears first. The rest can still be more than the channel has room for, so the mod normally deposits up to half the water depth, or the unscaled share of the load if that's larger. Slowing down right before you stop doesn't change that for soil that's already in the water.
 
 In an open river, the excess goes off the map. The mod checks that there's a wet path to an exit, and current over a waterfall counts. In a closed basin, it uses up the space in the same pool first. It reports leftover suspended soil and skipped terrain changes separately.
 
@@ -95,9 +104,19 @@ The progress card estimates the volume and number of column writes still in the 
 
 After the water drops its load, the final message lists skipped cuts and fills if they total at least 0.05 m³. These include thin layers and changes the game refused. At 25 cm resolution the mod skips deposits of 0.5 mm or less. A patch taking less than 7.5 mm per attempt gets up to 16 attempts. A refusal counts as eight. The mod keeps the net amount of waiting soil for the rest of this visit.
 
-## Recycled soil
+## Soil from the springs
 
-Springs that put out clean water forever cut every river down to gravel. So with `recycle` on (the default), soil that a river carries off the map comes back in the water of the springs that feed that river.
+Springs that put out clean water forever cut every river down to gravel. A real river arrives with soil from the land upstream. With `recycle` on (the default), the springs bring soil too.
+
+### In a time lapse
+
+Each spring brings as much sand as its own river holds. On a map that nobody has changed, the mod measures that while the river runs through its first two days, and then keeps the average. On a map with changes, or at another bed speed, it measures on a copy of the original map while your river keeps going. It saves the result in `mod_configs\rak_erosion`, one small file for each map and bed speed, so it measures only once.
+
+The amounts come from the map itself, so this works on any map. A river still wears its bed down and builds bars. The springs replace part of what it loses, not all of it.
+
+### With the other solvers
+
+Soil that a river carries off the map comes back in the water of the springs that feed that river.
 
 The river still carves first. Spring water picks up more soil as the bed wears down, and once the bed is 4 m under its original level, the water arrives with all the soil that the river's currents and eddies hold up. Soil comes back only where the current can carry it. The rest waits, so it doesn't pile up at a spring.
 
@@ -182,7 +201,7 @@ To build it and run the tests:
 
 A test runs again only after something it uses has changed. To run one test, name it, as in `.\build.bat transport`. To run them all from scratch, delete the `build` folder first. The first build can spend a minute setting up the compiler, and later builds reuse that setup from `build\msvc.bat`.
 
-The build compiles the DirectCompute shaders with `fxc` from the Windows SDK. If you have the CUDA toolkit, the build finds it through `CUDA_PATH`, adds the CUDA solver for `sm_86`, and links the static runtime. Set `EROSION_DIRECT_ONLY=1` to leave out CUDA, or `EROSION_CPU=1` to leave out both GPU solvers. It all ends up in the DLL, so players don't need a shader compiler or a CUDA installation.
+The build compiles the DirectCompute shaders with `fxc` from the Windows SDK. If you have the CUDA toolkit, the build finds it through `CUDA_PATH`, adds the CUDA solvers for `sm_86`, and links the static runtime. Set `EROSION_DIRECT_ONLY=1` to leave out CUDA, or `EROSION_CPU=1` to leave out both GPU solvers. It all ends up in the DLL, so players don't need a shader compiler or a CUDA installation.
 
 The GPU tests need a compatible GPU and driver. They run each GPU solver in the build and compare it with the CPU, including flood expansion and recovery after a simulated failure. Shallow water crosses the grid at eight bearings in two of these tests, once on a gentle slope and once on a steep one. The DirectCompute tests also check buffer reuse across site changes and narrow channels with dry banks. The site tests check parallel terrain generation, cache reuse and invalidation, and progress during startup and shutdown.
 
@@ -199,6 +218,8 @@ Other tests cover the following cases.
 The `eddies` test compares gusts, sand roughness, a narrow slot, a drowned drop, a hydraulic jump, a pool below a steep slope, a pillar, and two mirrored bends with published values. It also checks that a straight river stays wide, that eddies never create soil, and that the number of threads doesn't change the result.
 
 There's also a 512 by 512 column site that runs the mod and its threads for 20 simulated minutes as solo, guest, and host. Separate runs cover three minutes at speed 10,000, an obstructed outlet, soil staying separate between visits in all three modes, and the last co-op send. The co-op tests compare the players' terrain byte for byte. The `diagnostic` case checks for zero terrain writes and unchanged waiting soil in all three roles.
+
+The `lapse` and `site_lapse` tests need an NVIDIA GPU. The first erodes a small valley at two bed speeds, checks that every cubic meter is on the bed, in the water, or off the map, and compares a run through the game with one that skips it. The second runs the whole mod on the made-up site, on a changed map and on an untouched one, and checks that the next solver takes over when the card refuses.
 
 The native column test checks that the sand fraction stays constant over 10 deposition and erosion cycles, both with and without deposit history. The `reload` site test switches between two sets of saved columns on the same map as solo, host, and guest. It checks both grid sizes and reuses the player slot, site address, and map cache.
 
@@ -220,15 +241,28 @@ To check it in the real game, add `self test = 1` to `mod_configs\rak_erosion.in
 
 This part is for anyone who wants to know where the numbers come from. You don't need it to play.
 
-There are three solvers. With `gpu = 1` (the default), the mod tries CUDA first, then DirectCompute on the default Windows graphics adapter. Both compute flow and sediment transport at 25 cm, one flow cell per terrain column, and a CPU worker handles bed changes. With CUDA, the worker times each burst of one to eight substeps and aims for 4 ms per burst. A single substep can take longer than that. With DirectCompute, it splits each substep into two bursts. Pausing between bursts keeps the same substeps and updates the wet area at the same points. In a live game, a slower solver can receive a different water survey on its next update.
+There are four solvers. With `gpu = 1` and `time lapse = 1` (the defaults), the mod first tries the time lapse on CUDA. If that isn't available, it tries the 25 cm solver on CUDA, then on DirectCompute with the default Windows graphics adapter. Both of those compute flow and sediment transport at 25 cm, one flow cell per terrain column, and a CPU worker handles bed changes. With CUDA, the worker times each burst of one to eight substeps and aims for 4 ms per burst. A single substep can take longer than that. With DirectCompute, it splits each substep into two bursts. Pausing between bursts keeps the same substeps and updates the wet area at the same points. In a live game, a slower solver can receive a different water survey on its next update.
 
-The two GPU solvers share their equations in `src/flow.inl`, and they're written to round the same way. Both use explicit fused products and the same cube root for spillways, and both flush subnormal single-precision values to zero. The shader also corrects the rounding of division and square roots. DirectCompute needs double precision only for the sediment that leaves the map.
+The two 25 cm GPU solvers share their equations in `src/flow.inl`, and they're written to round the same way. Both use explicit fused products and the same cube root for spillways, and both flush subnormal single-precision values to zero. The shader also corrects the rounding of division and square roots. DirectCompute needs double precision only for the sediment that leaves the map.
 
 With `gpu = 0`, the mod uses the 1 m CPU solver. Set it before you start erosion. The mod also uses that solver if neither GPU solver starts or the original map is over the host memory budget. If the GPU fails during a run, the CPU continues at 25 cm to keep the water and sediment. `modloader.log` says which solver is active. Changing resolution leaves the existing terrain alone, and that includes any patterns from earlier runs.
 
+### Time lapse
+
+The time lapse keeps the water, the soil in it, and the bed on the card, in `src/lapse.cu` and the files that it includes. Each update runs two seconds of water in small steps and then changes the bed once. It uses only published river physics, without the limits that the other solvers need for play:
+
+- Digging, banks, and slides use the same soil thresholds and rates as the other solvers.
+- The sand that a current holds follows [Engelund and Hansen (1967)](https://resolver.tudelft.nl/uuid:81101b08-04b5-4082-9121-861949c336c9). More than that settles, and less picks up loose sand.
+- Mud settles only where the force on the bed is under 0.1 pascals.
+- Up to speed 250, the bed changes at its real rate for each second of water. Above that, each update counts 2, 5, or 10 times, which is the morphological factor in [Delft3D-FLOW](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf). Factors over 10 change the river's course, so the mod doesn't use them.
+
+I tuned it against a run of Valley in real time for 20 river days. At speed 5,000, the map lost 33% more soil than in real time over the first two days, and 2% more from day 2 to day 8. At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. No other map has a real-time run to compare with yet.
+
+The mod gives the card the game's ground four times a second and writes the changes back, the largest first. The solver already flows over changes that the game hasn't written yet. If more than an eighth of the wet area gets too far ahead, the river waits.
+
 ### Flow
 
-The game supplies a depth survey every 2 game seconds. In deep water, the solver moves the upper 4 m and counts the whole water column in the pressure head. Currents carry momentum around turns on a [staggered grid](https://www.mdpi.com/2311-5521/5/3/149). Manning friction uses both velocity components, so rotating a straight river doesn't change the drag. At a drop, only the water's own depth pushes it over the edge. On a slope, the full fall of the bed drives it, even where [each step between cells is taller than the water is deep](https://arxiv.org/abs/1206.4986). When water breaks onto a dry bed, friction sets the speed of the front. In a test with 1 m of water, the front lands within 2 m of a separate, finer solver after 16 seconds.
+This section and the next ones describe the solvers other than the time lapse. The game supplies a depth survey every 2 game seconds. In deep water, the solver moves the upper 4 m and counts the whole water column in the pressure head. Currents carry momentum around turns on a [staggered grid](https://www.mdpi.com/2311-5521/5/3/149). Manning friction uses both velocity components, so rotating a straight river doesn't change the drag. At a drop, only the water's own depth pushes it over the edge. On a slope, the full fall of the bed drives it, even where [each step between cells is taller than the water is deep](https://arxiv.org/abs/1206.4986). When water breaks onto a dry bed, friction sets the speed of the front. In a test with 1 m of water, the front lands within 2 m of a separate, finer solver after 16 seconds.
 
 ### Erosion and settling
 
@@ -279,7 +313,7 @@ These are approximate rules for a height field, and the mod speeds up bed change
 - In [measurements](https://www.engr.psu.edu/ce/hydro/hill/publications/jhe_06.pdf), the mean force under a hydraulic jump's roller nearly vanishes. In the mod it doesn't.
 - The pit in front of a pillar reaches about half the depth that HEC-18 gives at speed 200, and a quarter at speed 20. HEC-18 is an upper bound for bridge design.
 - Stopping forces the soil to settle, and the excess that leaves an open river is an estimate.
-- Recycled soil is a rule for play. It stands in for the hills upstream of the map.
+- Soil from the springs stands in for the hills upstream of the map. The amounts are estimates.
 
 ## License
 

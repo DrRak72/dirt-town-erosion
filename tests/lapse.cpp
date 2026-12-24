@@ -1,0 +1,149 @@
+// The time lapse on a channel, without the game. It needs an NVIDIA GPU.
+#include "../src/lapse.h"
+#include <cstdio>
+#include <cstdlib>
+
+using namespace erosion;
+#define CHECK(x) ((x) ? void() : (std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x), std::exit(1)))
+
+namespace {
+constexpr int rows = 192, cols = 48;
+// A dirt valley that falls 0.3%, with a stream bed 8 m wide, a spring at its head, and an open edge at its foot.
+std::unique_ptr<World> valley(float bed) {
+    auto w = std::make_unique<World>(rows, cols);
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < cols; ++x) {
+            const int i = w->at(y, x);
+            const float side = std::max(0.f, std::abs(x - 24 - 5 * std::sin(y * .06f)) - 4);
+            w->f[Z][i] = 20 - .003f * y + std::min(3.f, .4f * side);
+            w->f[ZMIN][i] = w->f[Z][i] - 10;
+            w->f[K][i] = .0085f / 1600 * bed, w->f[TC][i] = 3.3f, w->f[SAND][i] = .25f;
+            w->f[LEVEL][i] = -1e9f;
+            if (y == rows - 1) w->f[EDGE][i] = .05f;
+            if (y == 2 && side == 0) w->f[SRC][i] = .45f;
+        }
+    w->mark(), w->prime();
+    return w;
+}
+Params settings(float bed) {
+    Params p = defaults(bed);
+    p.dx = 1, p.cells = 1 << 28;
+    return p;
+}
+struct Bed {
+    std::vector<float> z;
+    double cut = 0, fill = 0, held = 0, left = 0;
+};
+Bed look(const World& w, const std::vector<float>& start, float times) {
+    Bed g;
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < cols; ++x) {
+            const int i = w.at(y, x);
+            CHECK(std::isfinite(w.bed(i)) && std::isfinite(w.f[H][i]) && w.f[H][i] >= 0 && w.f[S][i] >= 0 && w.f[M][i] >= 0);
+            const double d = double(w.f[Z][i]) - start[i] + w.f[ACC][i];
+            (d < 0 ? g.cut : g.fill) += std::abs(d), g.z.push_back(w.bed(i));
+            g.held += (double(w.f[S][i]) + w.f[M][i]) * times, g.left += w.exported(i) * times;
+        }
+    return g;
+}
+
+void speeds() {
+    const auto bed = [](float speed) { return Split::of(speed).bed(); };
+    CHECK(bed(1) == 1 && bed(100) == 1 && bed(250) == 1 && bed(251) == 2 && bed(500) == 2 && bed(1000) == 5);
+    CHECK(bed(2500) == 10 && bed(5000) == 10 && bed(10000) == 10);
+    CHECK(Split::of(100).start() == 1 && Split::of(500).start() == 1 && Split::of(1000).start() == 2 && Split::of(5000).start() == 5);
+}
+
+// Erode for an eighth of a day. Every cubic meter must be on the bed, in the water, or off the map, whatever the speed.
+Bed erode(float bed, bool commit) {
+    auto map = valley(bed);
+    const std::vector<float> start(map->f[Z], map->f[Z] + map->size());
+    Lapse river(*map, settings(bed), bed, commit);
+    if (!commit) river.ahead(1e9f);
+    for (int k = 0; k < 450; ++k) river.update(false);
+    river.store();
+    const size_t cells = river.springs.size();
+    CHECK(cells > 5 && river.brought() == 0);
+    for (const auto& s : river.springs) CHECK(s.share == 0);
+    river.measuring = true;
+    const int updates = int(10800 / (river.beat() * bed));
+    for (int k = 0; k < updates; ++k) {
+        if (k == updates / 2) river.startMeasuring();
+        // The mod exchanges the ground with the game between updates.
+        if (!commit && k % 100 == 0) river.store(), river.load();
+        river.update();
+    }
+    river.hold();
+    CHECK(!river.measuring && river.rivers == 1 && river.springs[0].share > 0 && river.springs[0].share < .15);
+    river.store();
+    const auto g = look(*map, start, bed);
+    const double brought = river.brought() * bed;
+    std::printf("  bed at %.0f: cut %.1f m3, filled %.1f, in the water %.1f, off the map %.1f, from the spring %.1f, spring %.2f%% sand\n",
+                bed, g.cut, g.fill, g.held, g.left, brought, 100 * river.springs[0].share);
+    CHECK(g.cut > 20 && brought > .5);
+    CHECK(std::abs(g.cut + brought - g.fill - g.held - g.left) < .002 * (g.cut + brought));
+    return g;
+}
+// The soil in the difference between two beds, as a share of the soil that moved.
+double apart(const Bed& a, const Bed& b) {
+    double sum = 0;
+    for (size_t i = 0; i < a.z.size(); ++i) sum += std::abs(double(a.z[i]) - b.z[i]);
+    return sum / (a.cut + a.fill);
+}
+
+// A run beside the river finds the spring's sand on a copy and leaves the map alone.
+void trial() {
+    auto map = valley(1);
+    const std::vector<float> start(map->f[Z], map->f[Z] + map->size());
+    Trial run(copyMap(*map, 10), settings(10), 10);
+    int steps = 1;
+    while (!run.step()) ++steps;
+    const double share = run.springs()[0].share;
+    std::printf("  a trial of %d updates gives %.2f%% sand\n", steps, 100 * share);
+    CHECK(run.progress() == 1 && run.bed() == 10 && share > 0 && share < .15);
+    CHECK(!std::memcmp(start.data(), map->f[Z], start.size() * 4));
+    // The river adopts what the trial found. A spring that the trial didn't have brings the mean.
+    Lapse river(*map, settings(1), 1, true);
+    river.adopt(run.springs());
+    CHECK(river.springs.size() == run.springs().size() && river.springs[0].share == share);
+    river.adopt({{map->at(0, 0), 1, .02}, {map->at(0, 1), 3, .06}});
+    CHECK(std::abs(river.springs[0].share - .05) < 1e-9);
+    // Clean springs bring nothing.
+    river.clean(true);
+    for (int k = 0; k < 60; ++k) river.update();
+    river.store();
+    CHECK(river.brought() == 0);
+    river.clean(false);
+    for (int k = 0; k < 60; ++k) river.update();
+    river.store();
+    CHECK(river.brought() > 0);
+}
+
+// The bed waits at the limit when the game doesn't take the changes.
+void limit() {
+    auto map = valley(10);
+    Lapse river(*map, settings(10), 10, false);
+    river.ahead(.05f);
+    for (int k = 0; k < 450; ++k) river.update(false);
+    CHECK(river.waiting() == 0);
+    for (int k = 0; k < 1500; ++k) river.update();
+    CHECK(river.waiting() > 100);
+    river.store();
+    for (size_t i = 0; i < map->size(); ++i) CHECK(std::abs(map->f[ACC][i]) < .06f);
+}
+}  // namespace
+
+int main() try {
+    std::puts("Time lapse");
+    speeds();
+    const auto real = erode(1, true), quick = erode(5, true), game = erode(5, false);
+    std::printf("  five times faster differs by %.0f%% of the soil that moved, and by %.1f%% through the game\n", 100 * apart(real, quick), 100 * apart(quick, game));
+    CHECK(std::abs(quick.cut / real.cut - 1) < .15 && apart(real, quick) < .35);
+    CHECK(apart(quick, game) < .02);
+    trial();
+    limit();
+    std::puts("lapse: passed");
+} catch (const std::exception& e) {
+    std::printf("lapse: %s\n", e.what());
+    return 1;
+}

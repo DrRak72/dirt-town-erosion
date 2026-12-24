@@ -124,6 +124,7 @@ struct World {
     float carry = realCarry;   // Highest acceleration of the suspended load since the last stop.
     int threads = 4;           // The most threads that may share the work on this world.
     bool hasLoad{};            // A river search needs only water fluxes.
+    bool leads{};              // A time lapse runs its own water, far ahead of the game's.
     bool measured{};           // SEEN contains a survey from the running game.
     int at(int y, int x) const { return (y + 1) * stride + 8 + x; }
     // The bed moves when soil enters or leaves the flow. The game can

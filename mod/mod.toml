@@ -1,5 +1,5 @@
 name = "RakErosion"
-version = "0.8.9"
+version = "0.9.0"
 author = "rak"
 description = "Flowing water wears away dirt, sand, clay, and topsoil. Bends dig their outer banks and build sandbars inside, eddies scour pits around boulders and pools under falls, and mud settles in quiet water. Rock, gravel, and ore stay. Press Control+F1 by default to start or stop. This changes the terrain. In co-op, run it on one player's game."
 loader = "4.0"
@@ -15,22 +15,32 @@ help = "Erosion starts off on every site. Press the key again to stop. Keep play
 
 [[setting]]
 name = "speed"
-default = "20"
+default = "100"
 control = "number"
 min = 1
 max = 10000
 step = 1
-help = "Use 1 for the field-rate estimate or 20 for faster erosion. Above 200 the water also carries more soil. At 10000 each grain counts 50 times, so changes are visible in minutes. Elapsed time gives only a rough estimate of natural erosion."
+help = "How many times faster than real time the rivers age. At 100, a day of river takes 14 minutes. At 5000, it takes 17 seconds. If the graphics card or the game can't keep up, the rivers age more slowly but take the same course."
 
 [[setting]]
 name = "gpu"
 default = "1"
-help = "Use 25 cm flow with CUDA or DirectCompute. Turn this off for 1 m CPU flow. Applies the next time erosion starts."
+help = "Use the graphics card. Turn this off for 1 m flow on the CPU. Applies the next time erosion starts."
+
+[[setting]]
+name = "time lapse"
+default = "1"
+help = "On NVIDIA cards, compute both the water and the bed on the card at 1 m. This makes `speed` a true time scale. Turn it off for the 25 cm solver, which only speeds up the bed. Applies the next time erosion starts."
+
+[[setting]]
+name = "river clock"
+default = "1"
+help = "Show the river's age and speed on screen while a time lapse runs. Applies right away."
 
 [[setting]]
 name = "recycle"
 default = "1"
-help = "Return the soil that a river carries off the map to the springs that feed that river. Turn this off for clean springs, which cut the riverbed down to gravel over time. Applies right away."
+help = "Let the springs bring soil. In a time lapse, they bring as much as the river itself holds on the original map. With the other solvers, they bring back what the river carried off the map. Turn this off for clean springs, which cut the riverbed down to gravel over time. Applies right away."
 
 [[setting]]
 name = "gpu budget"
@@ -39,7 +49,7 @@ control = "number"
 min = 10
 max = 100
 step = 5
-help = "Set the maximum percentage of time the flow solver can spend on GPU work between pauses. It automatically backs off when frames slow down. Lower the cap for smoother play at the same 25 cm resolution. Applies right away."
+help = "Set the maximum percentage of time the flow solver can spend on GPU work between pauses. It automatically backs off when frames slow down. Lower the cap for smoother play. The resolution stays the same. Applies right away."
 
 [[setting]]
 name = "builders"

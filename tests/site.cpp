@@ -2,7 +2,7 @@
 // the game's water, and coop.h stands in for its co-op queues. Checks what moved, what must not move, the soil balance,
 // and in co-op that every change reaches the other players without crowding out their own digging.
 //
-// With no argument, each scenario runs in a separate process.
+// With no argument, each scenario runs in a separate process. A build with CUDA runs only the time lapse.
 #include "../src/rak_erosion.cpp"
 #include "coop.h"
 #include <cstdio>
@@ -33,7 +33,7 @@ int writes{}, player{}, session_{}, lockedWrites{};
 uintptr_t freed{};
 std::wstring saves;
 bool key{};
-int shown[4]{}, stoppingCards{};
+int shown[4]{}, stoppingCards{}, clockCards{};
 std::map<std::string, std::string> values;
 std::vector<std::string> logs;
 coop::Net net;
@@ -167,6 +167,9 @@ void connectApi(MLApi& a) {
             ++shown[card->state[0] - '0'];
             if (const char* n = std::strrchr(card->state, ' '); n && std::strchr(n, '%'))
                 CHECK(std::atoi(n) >= 0 && std::atoi(n) <= 100);
+        } else if (!std::strncmp(card->state, "River day ", 10)) {
+            CHECK(session && session->lapse && session->stage == Stage::Running && !session->unloading());
+            ++clockCards;
         } else {
             CHECK(session && (session->unloading() || session->stage == Stage::Unloading || session->stage == Stage::Done));
             CHECK(card->hint && std::strstr(card->hint, "Stay on this site"));
@@ -1409,7 +1412,129 @@ void refusals(Water& water) {
     CHECK(ended.pending > 10);
 }
 
+#ifdef RAK_EROSION_CUDA
+// The time lapse computes the water by itself, and the game's ground follows it.
+void timeLapse(Water& water, const std::vector<Cell>& first) {
+    const auto logged = [](const char* text) {
+        return std::any_of(logs.begin(), logs.end(), [&](const std::string& l) { return l.find(text) != std::string::npos; });
+    };
+    const auto running = [&] {
+        const auto deadline = GetTickCount64() + patience;
+        for (int i = 0; !session || session->stage != Stage::Running; ++i) {
+            CHECK(on && GetTickCount64() < deadline);
+            turn();
+            if (i % 20 == 0) Sleep(1);
+        }
+    };
+    // Play at up to about twice the normal speed until `ready`.
+    int most = 0;
+    const auto play = [&](auto ready) {
+        const auto deadline = GetTickCount64() + 3 * patience;
+        for (int s = 0; !ready(); ++s) {
+            const int before = writes;
+            const auto began = GetTickCount64();
+            for (int i = 0; i < 60 && session; ++i) {
+                turn();
+                if (i % 2) Sleep(1);
+            }
+            most = std::max(most, writes - before);
+            // The measurement runs between the river's updates. Leave it the time that it has in play.
+            while (session && session->measuringSand && GetTickCount64() - began < 1000) Sleep(5);
+            if (s % 2) water.step();
+            CHECK(GetTickCount64() < deadline);
+        }
+    };
+    values["speed"] = "5000", values["gpu budget"] = "100";
+    begin();
+    renderBudget.percent = 100;  // No player waits for a frame here.
+    CHECK(session->lapse && session->backend == 3 && !session->live().native && session->recycle);
+    CHECK(logged("time lapse on CUDA at 1 m"));
+    // Players dug a channel here, so the mod measures the springs' sand on a copy of the original map. The river runs on.
+    play([] { return session->riverDays >= .3; });
+    CHECK(session->bedSpeed == 10 && session->measuringSand && clockCards);
+    play([] { return !session->measuringSand; });
+    const float known = session->riverDays;
+    play([&] { return session->riverDays >= known + .2; });
+    CHECK(session->bedSpeed == 10);
+    std::printf("  river day %.2f, %.0f times real time, at most %d columns a second\n", session->riverDays.load(), session->pacedSpeed.load(), most);
+    int saved = 0;
+    WIN32_FIND_DATAW found;
+    if (HANDLE h = FindFirstFileW((saves + L"\\*.supply").c_str(), &found); h != INVALID_HANDLE_VALUE) {
+        do ++saved;
+        while (FindNextFileW(h, &found));
+        FindClose(h);
+    }
+    CHECK(saved >= 1);
+
+    // Off: the mod writes the rest of the bed. The soil in the water goes with the water.
+    int worst = 0;
+    const auto t = unload(worst);
+    CHECK(!session && logged("Net fill pending") && logs.back().find("The rivers aged") != std::string::npos);
+    double cut = 0, fill = 0;
+    int under = 0;
+    for (size_t i = 0; i < ground.size(); ++i) {
+        const float h = ground[i].height(), d = h - first[i].height();
+        (d < 0 ? cut : fill) += std::abs(d) / 16;
+        const int z = int(i / N), band = z / 64;
+        under += d < -.001f && (h < std::max(untouched[i].height() - 10, ground[i].base + .3f) - .003f || band == 1 || band == 2);
+        CHECK(std::isfinite(h) && ground[i].base == first[i].base);
+    }
+    const double balance = t.cut - t.fill - t.left - t.water - t.balance;
+    std::printf("  cut %.1f m3, settled %.1f, left %.1f, the springs brought %.1f, not written %.2f, balance %.3f, off in %d s\n",
+                cut, fill, t.left, t.returned, t.pending, balance, unloadSeconds);
+    CHECK(cut > 100 && fill > 1 && t.returned > 0 && !under && !lockedWrites);
+    CHECK(std::abs((cut - fill) - (t.cut - t.fill)) < .05);
+    CHECK(std::abs(balance) < .002 * t.cut + .05);
+    CHECK(t.water < .01 && t.pending < std::max(1., .02 * cut));
+
+    // The next start knows the springs' sand.
+    begin();
+    play([] { return session->riverDays >= .1; });
+    CHECK(session->bedSpeed == 10 && !session->measuringSand);
+    // A slower bed needs its own measurement.
+    values["speed"] = "1000";
+    play([] { return session->measuringSand.load(); });
+    CHECK(session->bedSpeed == 10);
+    values["speed"] = "5000";
+    leaving(site);
+
+    // Nobody has changed this map, so the river measures its own sand and starts with a slower bed.
+    ground = untouched;
+    turn();
+    begin();
+    play([] { return session->riverDays >= .1; });
+    CHECK(session->bedSpeed == 5 && session->measuringSand);
+
+    // When the card refuses a solver, the next one takes over.
+    session->backend = -1;
+    turn();
+    CHECK(session && !session->lapse && session->live().native);
+    running();
+    CHECK(session->backend == 1);
+    session->backend = -1;
+    turn();
+    CHECK(session && !session->lapse && !session->live().native);
+    leaving(site);
+    // The settings choose the solver.
+    turn();
+    for (const auto& [name, fine] : {std::pair{"time lapse", true}, std::pair{"gpu", false}}) {
+        values[name] = "0";
+        key = true;
+        turn();
+        CHECK(session && !session->lapse && session->live().native == fine);
+        leaving(site);
+        turn();
+    }
+}
+#endif
+
 int main(int count, char** words) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef RAK_EROSION_CUDA
+    char only[] = "lapse";
+    char* alone[] = {words[0], only};
+    if (count < 2) count = 2, words = alone;
+#endif
     if (count < 2) {
         const auto start = [&](const char* mode) {
             return _popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r");
@@ -1437,6 +1562,7 @@ int main(int count, char** words) {
     else if (mode == "diagnostic") std::puts("Solver only");
     else if (mode == "native") std::puts("native shutdown");
     else if (mode == "packet") std::puts("co-op final send");
+    else if (mode == "lapse") std::puts("Time lapse in the mod");
     else std::printf("%s, %d minutes\n", mode.c_str(), mode == "fastest" || mode == "refused" ? 3 : mode == "edge" || mode == "recycle" ? 5 : 20);
     static MLApi a;
     connectApi(a);
@@ -1464,6 +1590,9 @@ int main(int count, char** words) {
     if (mode == "startup") startup();
     else if (mode == "reload") reloadDeposits();
     else if (mode == "diagnostic") diagnostic(first);
+#ifdef RAK_EROSION_CUDA
+    else if (mode == "lapse") timeLapse(*water, first);
+#endif
     else if (mode == "solo") solo(*water, first);
     else if (mode == "packet") receding(), bend(), lastPacket();
     else if (mode == "guest") guest(*water);

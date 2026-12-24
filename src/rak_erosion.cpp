@@ -20,6 +20,7 @@ int stayingPlayer{-1};
 VisitSoil& visitSoil = *new VisitSoil;  // Same lifetime as the session holder.
 Stage told{};
 FrameBudget renderBudget;
+bool riverClock{true};  // Show the river days while a time lapse runs.
 ULONGLONG nextRead{}, nextLog{}, nextProgress{};
 double stepSeconds = 1. / 60;
 SRWLOCK lock = SRWLOCK_INIT;
@@ -31,8 +32,9 @@ void say(const char* text) {
 
 void readSettings() {
     if (!session) return;
-    session->speed = float(prefs::number(api, modId, "speed", 20, 1, 10000));
+    session->speed = float(prefs::number(api, modId, "speed", 100, 1, 10000));
     session->recycle = prefs::flag(api, modId, "recycle", true);
+    riverClock = prefs::flag(api, modId, "river clock", true);
     renderBudget.limit(int(prefs::number(api, modId, "gpu budget", FrameBudget::defaultCap, FrameBudget::minimum, 100)));
     session->gpuPercent = renderBudget.percent;
 }
@@ -65,15 +67,23 @@ void reportDeposits(const Ground& ground) {
                  ground.sandFilled, 100 * ground.sandFilled / ground.filled, ground.filled - ground.sandFilled);
 }
 
+const char* solverName(const Session& s) {
+    const int backend = s.backend;
+    return backend == 1 ? "CUDA" : backend == 2 ? "DirectCompute" : backend == 3 ? "CUDA time lapse" : "CPU";
+}
+
 void performance(const Session& s, const Totals& t) {
     if (!s.frames) return;
-    api->Log(modId, "Performance 0.8.9, %s, %s at %s. %.1f FPS (%.2f ms/frame, %.1f s sampled, baseline %.2f ms). "
+    api->Log(modId, "Performance 0.9.0, %s, %s at %s. %.1f FPS (%.2f ms/frame, %.1f s sampled, baseline %.2f ms). "
              "%lld s simulated, %llu columns written, %.2f ms/frame in terrain writer. "
              "%llu tile updates across %llu writing ticks.",
-             s.solverOnly ? "solver only" : "full erosion", s.backend == 1 ? "CUDA" : s.backend == 2 ? "DirectCompute" : "CPU",
+             s.solverOnly ? "solver only" : "full erosion", solverName(s),
              s.live().native ? "25 cm" : "1 m", 1000. * s.frames / s.frameTime, s.frameTime / s.frames,
              s.frameTime / 1000, renderBudget.baselineMs, t.simulated, s.columnsWritten, s.writeMs / s.frames,
              s.tilesWritten, s.writingTicks);
+    if (s.lapse)
+        api->Log(modId, "River day %.2f. Speed %.0f of %.0f, bed %.0f times real time%s.", s.riverDays.load(), s.pacedSpeed.load(),
+                 s.speed.load(), s.bedSpeed.load(), s.measuringSand ? ", measuring the sand in the rivers" : "");
 }
 
 void stop(const char* why) {
@@ -95,7 +105,23 @@ void stop(const char* why) {
     nextProgress = 0;
 }
 
-void start(uintptr_t site, int player, bool solverOnly, bool retry = false) {
+// The solvers, best first. A run starts with the first one that the build and the settings allow. If the graphics card
+// can't run it, the next one takes over.
+enum class Solver { TimeLapse, Fine, Coarse };
+Solver choose(Solver from) {
+#ifdef RAK_EROSION_GPU
+    if (from == Solver::Coarse || !prefs::flag(api, modId, "gpu", true)) return Solver::Coarse;
+#ifdef RAK_EROSION_CUDA
+    if (from == Solver::TimeLapse && prefs::flag(api, modId, "time lapse", true)) return Solver::TimeLapse;
+#endif
+    return Solver::Fine;
+#else
+    (void)from;
+    return Solver::Coarse;
+#endif
+}
+
+void start(uintptr_t site, int player, bool solverOnly, Solver from = Solver::TimeLapse) {
     Recipe recipe;
     if (!readRecipe(site, recipe)) {
         on = false;
@@ -104,14 +130,9 @@ void start(uintptr_t site, int player, bool solverOnly, bool retry = false) {
     api->Log(modId, "Reading the original map. %zu springs, %zu placed ponds, %s edges, player %d.", recipe.springs.size(),
              recipe.ponds.size(), recipe.openEdge ? "open" : "closed", player);
     try {
-        bool native = false;
-#ifdef RAK_EROSION_GPU
-        native = !retry && prefs::flag(api, modId, "gpu", true);
-#else
-        (void)retry;
-#endif
-        session = std::make_unique<Session>(site, player, engine, recipe, savedFolder(), visitSoil, native,
-                                            int(prefs::number(api, modId, "builders", 0, 0, 8)), solverOnly);
+        const Solver solver = choose(from);
+        session = std::make_unique<Session>(site, player, engine, recipe, savedFolder(), visitSoil, solver == Solver::Fine,
+                                            int(prefs::number(api, modId, "builders", 0, 0, 8)), solverOnly, solver == Solver::TimeLapse);
         api->Log(modId, "Original ground: %d builders, %d blocks.", session->builderCount(), session->blockCount());
     } catch (...) {
         session.reset();
@@ -206,9 +227,10 @@ void progress(Session& s, Stage stage) {
     } else if (stage == Stage::Settling) {
         const int percent = std::min(100, s.warmed.load() * 100 / Session::warmupSeconds);
         std::snprintf(line, sizeof line, "3/3   Estimating currents   %d%%", percent);
-        const int backend = s.backend.load();
-        std::snprintf(hint, sizeof hint, "%s   /   %s", backend == 2 ? "DirectCompute" : backend == 1 ? "CUDA" : "CPU",
-                      s.live().native ? "25 cm" : "1 m");
+        std::snprintf(hint, sizeof hint, "%s   /   %s", solverName(s), s.live().native ? "25 cm" : "1 m");
+    } else if (stage == Stage::Running && s.lapse && riverClock) {
+        std::snprintf(line, sizeof line, "River day %.*f", s.riverDays < 10 ? 2 : 1, s.riverDays.load());
+        if (s.pacedSpeed > 0) std::snprintf(hint, sizeof hint, "%.0f times real time", s.pacedSpeed.load());
     } else return;
     MLCard card{};
     card.title = "RAK EROSION";
@@ -236,6 +258,7 @@ void report() {
         if (stage == Stage::Running) {
             nextLog = now + 30000;
             say(s.solverOnly ? "Solver only. Terrain changes are disabled."
+                : s.backend == 3 ? "Erosion is running as a time lapse on CUDA at 1 m."
                 : s.backend == 1 ? "Erosion is running on CUDA at 25 cm."
                 : s.backend == 2 ? "Erosion is running on DirectCompute at 25 cm." : "Erosion is running on the CPU.");
         }
@@ -287,9 +310,9 @@ void report() {
     if (s.backend == -2) api->Log(modId, "GPU stopped. %s", s.deviceError.c_str());
 #ifdef RAK_EROSION_GPU
     if (s.backend > 0 && (stage == Stage::Settling || stage == Stage::Running))
-        api->Log(modId, "25 cm solver %s. GPU budget %d%% (cap %d%%). Frames %.1f ms, baseline %.1f ms. "
+        api->Log(modId, "Solver: %s at %s. GPU budget %d%% (cap %d%%). Frames %.1f ms, baseline %.1f ms. "
                  "Last GPU flow %.1f ms including %.1f ms of pacing.",
-                 s.backend == 1 ? "CUDA" : "DirectCompute", s.gpuPercent.load(), renderBudget.cap,
+                 solverName(s), s.live().native ? "25 cm" : "1 m", s.gpuPercent.load(), renderBudget.cap,
                  renderBudget.frameMs, renderBudget.baselineMs, t.gpuMs, t.gpuWaitMs);
     if (s.backend == 2 && t.gpu.slices) {
         const auto& g = t.gpu;
@@ -357,19 +380,23 @@ void tick(uintptr_t site) {
             }
             return;
         }
+        char age[48]{};
+        if (session->lapse) std::snprintf(age, sizeof age, " The rivers aged %.1f days.", session->riverDays.load());
         stop("switched off");
         if (!on) {
             if (ended.pendingCuts + ended.pendingFills >= .05 || ended.water >= .05) {
-                char text[180];
+                char text[220];
                 if (ended.water >= .05)
-                    std::snprintf(text, sizeof text, "Erosion off. %.2f m3 stayed in the water. %.2f m3 of terrain changes remain unwritten.",
-                                  ended.water, ended.pendingCuts + ended.pendingFills);
+                    std::snprintf(text, sizeof text, "Erosion off.%s %.2f m3 stayed in the water. %.2f m3 of terrain changes remain unwritten.",
+                                  age, ended.water, ended.pendingCuts + ended.pendingFills);
                 else
-                    std::snprintf(text, sizeof text, "Erosion off. Finished. Skipped %.2f m3 of cuts and %.2f m3 of fills.",
-                                  ended.pendingCuts, ended.pendingFills);
+                    std::snprintf(text, sizeof text, "Erosion off. Finished.%s Skipped %.2f m3 of cuts and %.2f m3 of fills.",
+                                  age, ended.pendingCuts, ended.pendingFills);
                 return say(text);
             }
-            return say("Erosion off. Finished settling soil.");
+            char text[120];
+            std::snprintf(text, sizeof text, "Erosion off. Finished settling soil.%s", age);
+            return say(text);
         }
     }
     if (!session) {
@@ -379,11 +406,13 @@ void tick(uintptr_t site) {
     const auto now = GetTickCount64();
     if (now >= nextRead) readSettings(), nextRead = now + 500;
     if (session->backend == -1) {
-        const bool solverOnly = session->solverOnly;
-        api->Log(modId, "GPU unavailable. %s", session->deviceError.c_str());
+        const bool solverOnly = session->solverOnly, lapse = session->lapse;
+        api->Log(modId, "%s unavailable. %s", lapse ? "Time lapse" : "GPU", session->deviceError.c_str());
         stop("GPU unavailable");
-        start(site, player, solverOnly, true);
-        if (session) say("GPU unavailable. Erosion will use the CPU at 1 m.");
+        if (!on) return say("Erosion off. The GPU stopped before the mod finished writing.");
+        start(site, player, solverOnly, lapse ? Solver::Fine : Solver::Coarse);
+        if (session) say(lapse ? "The time lapse can't run on this GPU. Erosion will use the regular solver."
+                               : "GPU unavailable. Erosion will use the CPU at 1 m.");
         return;
     }
     if (!session->step(stepSeconds)) {

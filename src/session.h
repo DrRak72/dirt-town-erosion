@@ -12,11 +12,16 @@
 #ifdef RAK_EROSION_GPU
 #include "gpu.h"
 #endif
+#ifdef RAK_EROSION_CUDA
+#include "lapse.h"
+#endif
 #include <bit>
 #include <deque>
 #include <atomic>
 #include <cstdio>
 #include <functional>
+#include <map>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -68,6 +73,7 @@ class Session {
     const uintptr_t site;
     const int player;
     const bool solverOnly;  // Fixed for this session, including the GPU fallback.
+    const bool lapse;       // `speed` is a time scale. See lapse.h.
     std::atomic<Stage> stage{Stage::Rebuilding};
     static constexpr int warmupSeconds = 120;
     std::atomic<int> warmed{};
@@ -89,7 +95,11 @@ class Session {
     std::atomic<bool> riversDone{}, riversCached{};
     std::atomic<float> speed{20};
     std::atomic<bool> recycle{true};  // Return the soil that leaves the map to the springs.
-    std::atomic<int> backend{};  // 0 CPU, 1 CUDA, 2 DirectCompute, -1 retry at 1 m, -2 CPU after device failure.
+    // 0 CPU, 1 CUDA, 2 DirectCompute, 3 CUDA time lapse, -1 retry with the next solver, -2 CPU after device failure.
+    std::atomic<int> backend{};
+    // Time lapse: days of real erosion so far, the speed that the river reached, and the speed of its bed.
+    std::atomic<float> riverDays{}, pacedSpeed{}, bedSpeed{};
+    std::atomic<bool> measuringSand{};
     std::atomic<int> gpuPercent{FrameBudget::initial};
     std::string deviceError;  // Read only after the worker publishes a negative backend.
     Link link;                 // Simulation thread only. The caller reads the game's queues into it.
@@ -109,8 +119,8 @@ class Session {
 
     // Call on the simulation thread. Throws if the ground can't be read.
     Session(uintptr_t s, int who, const Engine& e, const Recipe& map, std::wstring cacheFolder, VisitSoil& visit,
-            bool native = false, int requested = 0, bool preview = false)
-        : site(s), player(who), solverOnly(preview), engine(e), recipe(map), folder(std::move(cacheFolder)), waiting(visit) {
+            bool native = false, int requested = 0, bool preview = false, bool timeLapse = false)
+        : site(s), player(who), solverOnly(preview), lapse(timeLapse), engine(e), recipe(map), folder(std::move(cacheFolder)), waiting(visit) {
         link.limited = who > 0;
         ground.native = native;
         if (!ground.open(site, engine.ground) || !ground.materials.read(site)) throw 1;
@@ -260,6 +270,7 @@ class Session {
     // limit in write(). The network still controls the pace in co-op.
     int columnsPerSecond() const {
         if (linked) return 2000;
+        if (lapse && !unloadWanted) return 480000;  // The time limit in `write` comes first.
         return speed > 200 || unloadWanted ? 60000 : 15000;
     }
 
@@ -293,10 +304,12 @@ class Session {
     Recycler recycler;               // Physics thread only.
     Loan loan;                       // Physics thread only.
     Turns turns;                     // Physics thread only.
+    double brought{}, broughtBefore{};  // Time lapse, physics thread only: soil from the springs, as a depth of bed summed over cells.
     std::deque<Sample> inbox;       // Guarded by `gate`: simulation thread to worker.
     std::vector<Job> jobs;           // Guarded by `gate`: worker to simulation thread.
     std::vector<Outlet> outlets;     // Guarded by `gate`: the springs and drains that run now.
     std::atomic<int> outletVersion{};
+    std::vector<uint8_t> flowing;    // Guarded by `gate`: blocks with the solver's own water in a time lapse.
 
     // ---- Simulation thread.
     double clock{}, credit{}, depthRow{}, nextOutlets{};
@@ -364,9 +377,15 @@ class Session {
             }
             return;
         }
+        // A time lapse can reach ground that the game's water hasn't reached yet.
+        std::vector<uint8_t> also;
+        if (lapse) {
+            Lock lock(gate);
+            also = flowing;
+        }
         for (int b = 0; b < int(wet.size()); ++b) {
             const int z = b / blocksX, x = b % blocksX;
-            bool on = false;
+            bool on = !also.empty() && also[b];
             for (int dz = std::max(0, z - 1); dz <= std::min(blocksZ - 1, z + 1); ++dz)
                 for (int dx = std::max(0, x - 1); dx <= std::min(blocksX - 1, x + 1); ++dx) on |= wet[size_t(dz) * blocksX + dx] != 0;
             if (on && !active[b]) queue(b);
@@ -383,7 +402,7 @@ class Session {
         const bool moved = std::abs(total - sum[b]) > 1e-3;
         sum[b] = total;
         if (!active[b]) {
-            if (moved) post(overview);
+            if (moved) lapse ? queue(b) : post(overview);
         } else if (moved || uint32_t(clock) > look[b] + 30)
             queue(b);
     }
@@ -439,7 +458,9 @@ class Session {
         const auto& g = ground.surface.grid;
         if (!hover::ReadPipes(ground.surface.pipes, site, g, {1, 0}, g.size, g.size)) return;
         const Timer timer;
-        const auto may = [&] { return room() && (link.limited || timer.ms() < 1.25); };
+        // A fast time lapse has the most to write. Its player asked for that, so give it more of each step.
+        const double most = lapse && speed > 1000 ? 2.5 : 1.25;
+        const auto may = [&] { return room() && (link.limited || timer.ms() < most); };
         bool firstWrite = true;
         // Only this thread advances the two totals. Keep the original order of additions
         // and publish them with each answer, including a partial job at the end of a tick.
@@ -482,7 +503,7 @@ class Session {
                     if (!written) --link.room;
                 }
                 ground.shutUntil[size_t(r) * frame.cols + c].record(uint32_t(clock), want, made, lostContact && stage == Stage::Running,
-                                                                    stage == Stage::Unloading ? refusalWait : 60);
+                                                                    stage == Stage::Unloading ? refusalWait : lapse ? 10 : 60);
                 const double volume = double(made) * frame.dx * frame.dx;
                 (made < 0 ? cut : fill) += std::abs(volume);
             }
@@ -820,7 +841,7 @@ class Session {
             }
         }
         w.mark();
-        recycler.connect(w);
+        if (!lapse) recycler.connect(w);
     }
 
     // ---- Soil off the map.
@@ -867,12 +888,298 @@ class Session {
                 entries.push_back({(s.cell % w.stride - 8) * per, (s.cell / w.stride - 1) * per, s.sand * area, s.mud * area});
         waiting = {groundKey, std::move(entries)};
     }
+#ifdef RAK_EROSION_CUDA
+    // ---- Time lapse, on the physics thread. See lapse.h.
+
+    // The sand that each spring brings depends on the map and on the speed of the bed. Measure it once for each, and keep
+    // it in a small file.
+    struct SupplyHeader {
+        char tag[8]{'S', 'U', 'P', 'P', 'L', 'Y', '0', '1'};
+        uint64_t key{};
+        int springs{};
+        float bed{};
+    };
+    SupplyHeader supplyHeader(const World& map, float bed) const {
+        SupplyHeader head;
+        uint64_t key = groundKey;
+        for (int k : {SRC, LEVEL})
+            for (int r = 0; r < frame.rows; ++r) fnv(key, &map.f[k][map.at(r, 0)], frame.cols * sizeof(float));
+        head.key = key, head.bed = bed;
+        return head;
+    }
+    std::wstring supplyPath(const SupplyHeader& head) const {
+        wchar_t name[48];
+        swprintf_s(name, L"\\%016llx-%d.supply", head.key, int(head.bed));
+        return folder + name;
+    }
+    std::vector<Inlet> loadSupply(const World& map, float bed) const {
+        const auto want = supplyHeader(map, bed);
+        std::vector<Inlet> springs;
+        if (FILE* f = folder.empty() ? nullptr : _wfsopen(supplyPath(want).c_str(), L"rb", _SH_DENYWR)) {
+            SupplyHeader was{};
+            if (fread(&was, sizeof was, 1, f) == 1 && !std::memcmp(was.tag, want.tag, sizeof was.tag) && was.key == want.key && was.bed == want.bed &&
+                was.springs > 0 && was.springs <= lapse::Device::maxSprings) {
+                springs.resize(was.springs);
+                if (fread(springs.data(), sizeof(Inlet), springs.size(), f) != springs.size()) springs.clear();
+            }
+            fclose(f);
+        }
+        for (const auto& s : springs)
+            if (!(s.share >= 0 && s.share <= .15 && s.rate > 0)) return {};
+        return springs;
+    }
+    void saveSupply(const World& map, float bed, const std::vector<Inlet>& springs) const {
+        auto head = supplyHeader(map, bed);
+        head.springs = int(springs.size());
+        if (folder.empty() || springs.empty()) return;
+        std::vector<uint8_t> bytes(reinterpret_cast<const uint8_t*>(&head), reinterpret_cast<const uint8_t*>(&head + 1));
+        bytes.insert(bytes.end(), reinterpret_cast<const uint8_t*>(springs.data()), reinterpret_cast<const uint8_t*>(springs.data() + springs.size()));
+        keep(folder, supplyPath(head), bytes);
+    }
+    // Put the map's own ground back into a copy of the world. Returns how far the wet ground has moved from it on average.
+    double restore(World& map) const {
+        const auto was = originalCells(frame);
+        double moved = 0;
+        size_t cells = 0;
+        for (int r = 0; r < frame.rows; ++r)
+            for (int c = 0; c < frame.cols; ++c) {
+                const int i = map.at(r, c);
+                const float z = was[size_t(r) * frame.cols + c], change = map.f[Z][i] - z;
+                if (map.f[Z][i] >= 1e5f || !(std::abs(z) < 1e5f)) continue;
+                if (map.f[H][i] > .02f) moved += std::abs(change), ++cells;
+                if (std::abs(change) < .02f) continue;
+                map.f[H][i] = std::max(0.f, map.f[H][i] + change);
+                map.f[Z][i] = z, map.f[ZMIN][i] = std::min(map.f[ZMIN][i], z);
+                map.f[DEP][i] = map.f[DEPS][i] = map.f[LAG][i] = 0;
+            }
+        map.prime();
+        return cells ? moved / cells : 0;
+    }
+    // List every block with something to write, most urgent first. The bed can move where no water is left.
+    void rank(const World& w, const Params& p, std::vector<std::pair<float, int>>& score) const {
+        score.clear();
+        for (int by = 0; by < blocksZ; ++by)
+            for (int bx = 0; bx < blocksX; ++bx) {
+                const int corner = w.at(by * 8, bx * 8);
+                float most = 0;
+                for (int y = 0; y < 8; ++y)
+                    for (int i = corner + y * w.stride, e = i + 8; i < e; ++i)
+                        if (const float size = std::abs(w.f[ACC][i]); size > most && w.accepts(i, w.f[ACC][i])) most = size;
+                if (most >= p.step) score.push_back({-most, corner});
+            }
+        std::sort(score.begin(), score.end());
+    }
+    void timeLapse() {
+        try {
+            runLapse();
+        } catch (const std::runtime_error& e) {
+            deviceError = e.what();
+            backend = -1;
+        }
+    }
+    void runLapse() {
+        GpuPacing pace{gpuPercent, stop, unloadWanted};
+        const auto paced = [&](auto work) {
+            const Timer timer;
+            work();
+            pace.pause(timer.ms(), 1);
+        };
+        World w(frame.rows, frame.cols);
+        closeEdges(w, frame, recipe);
+        std::deque<Sample> batch;
+        std::vector<int> busy(size_t(blocksX) * blocksZ, 0);  // Columns on their way to each block, roughly.
+        while (!scanned) {
+            if (stop) return;
+            take(w, batch, busy, 1);
+            Sleep(10);
+        }
+        take(w, batch, busy, 1);
+        copyWater(w);
+        std::memcpy(w.f[H], w.f[SEEN], w.size() * 4);
+        int plumbed = outletVersion;
+        connect(w);
+        w.prime();
+
+        // An untouched map can measure its springs as it goes. On a worn one, measure on the map as it was.
+        const auto before = copyMap(w);
+        const bool worn = restore(*before) > .1;
+        Split split = Split::of(speed);
+        float bed = worn ? split.bed() : split.start();
+        const auto soil = [&](float ratio) {
+            for (size_t i = 0; i < w.size(); ++i) w.f[K][i] *= ratio;
+        };
+        const auto parameters = [&](float times) {
+            Params now = defaults(times);
+            now.dx = frame.dx;
+            return now;
+        };
+        soil(bed);
+        sediment.times = bed;
+        Params p = parameters(bed);
+        w.leads = true;
+        Lapse river(w, p, bed, false);
+        river.ahead(solverOnly ? 1e9f : 1.5f);
+        backend = 3;
+
+        // Let the currents develop before they can move soil.
+        stage = Stage::Settling;
+        const int calm = int(settling / river.beat());
+        for (int k = 0; k < calm; ++k) {
+            if (stop) return;
+            if (k % 50 == 0) take(w, batch, busy, bed), river.load();
+            paced([&] { river.update(false); });
+            warmed = (k + 1) * warmupSeconds / calm;
+        }
+        river.store();
+
+        std::map<int, std::vector<Inlet>> supplies;  // By speed of the bed. Empty: not measured yet.
+        const auto known = [&](float times) -> const std::vector<Inlet>& {
+            const auto [at, fresh] = supplies.try_emplace(int(times));
+            if (fresh) at->second = loadSupply(*before, times);
+            return at->second;
+        };
+        const auto learn = [&](float times, const std::vector<Inlet>& springs) {
+            supplies[int(times)] = springs;
+            saveSupply(*before, times, springs);
+        };
+        std::unique_ptr<Trial> trial;
+        double learned = 0;     // River days for which the springs have followed the river's own water.
+        bool sampling = false;  // Those days count toward the average.
+        const auto supply = [&] {
+            river.measuring = known(bed).empty();
+            if (!river.measuring) river.adopt(known(bed));
+        };
+        supply();
+        stage = Stage::Running;
+        std::vector<std::pair<float, int>> score;
+        std::vector<Job> out;
+        std::vector<int> ending;             // Blocks to write while unloading.
+        int64_t last = clockMs, next = last, report = last + 10000;
+        double owed = 0, skipped = 0;        // Seconds of water still to run, and seconds of play that the river missed.
+        double days = 0, reported = 0;       // River days so far, and at the last report.
+        double workMs = 0;
+        int crowded = 0;     // Rises while the co-op link can't keep up with the water.
+        bool rough = false;  // Schedule a block at 10 cm of change instead of 2 cm.
+        const float step = p.step;
+        for (;;) {
+            while (clockMs < next && !(unloadWanted && stage != Stage::Unloading)) {
+                if (stop) return;
+                if (trial && stage == Stage::Running) {
+                    bool ready = false;
+                    paced([&] { ready = trial->step(); });
+                    if (ready) learn(trial->bed(), trial->springs()), trial.reset();
+                } else Sleep(5);
+            }
+            if (stop) return;
+            const int64_t now = clockMs;
+            const double passed = (now - last) / 1000.;
+            last = now, next = now + 250;
+            take(w, batch, busy, bed);
+            if (unloadWanted) {
+                trial.reset();
+                const bool fresh = copyWater(w);
+                if (stage != Stage::Unloading) {
+                    // The water takes its soil along, as it did all the time.
+                    for (size_t i = 0; i < w.size(); ++i)
+                        w.carryOut(int(i), double(w.f[S][i]) + w.f[M][i]), w.f[S][i] = w.f[M][i] = 0;
+                    begin(w, p, busy, ending);
+                } else if (fresh) prioritize(w, busy, ending);
+                if (flush(w, p, busy, ending)) {
+                    stage = Stage::Done;
+                    return;
+                }
+                next = now + (std::accumulate(busy.begin(), busy.end(), 0) < columnsPerSecond() ? 125 : 1000);
+                owed = 0;
+                continue;
+            }
+            if (stage == Stage::Unloading) stage = Stage::Running;  // Switched on again before the soil was all written.
+            const auto from = std::chrono::steady_clock::now();
+            copyWater(w);
+            if (const int v = outletVersion; v != plumbed) plumbed = v, connect(w), river.connect();
+
+            // Change the speed of the bed once the springs' sand at that speed is known.
+            split = Split::of(speed);
+            const float want = !worn && days < Split::days ? split.start() : split.bed();
+            if (want != bed && !known(want).empty()) {
+                // The soil in the water now stands for more or less of the bed.
+                double load = 0;
+                for (size_t i = 0; i < w.size(); ++i) {
+                    load += double(w.f[S][i]) + w.f[M][i];
+                    const double left = w.exported(int(i)) * bed / want;
+                    w.f[OUT_][i] = float(left), w.f[OUT_REM][i] = float(left - w.f[OUT_][i]);
+                }
+                brought += load * (double(want) - bed);
+                soil(want / bed);
+                bed = want;
+                sediment.owed *= sediment.times / bed, sediment.times = bed;
+                p = parameters(bed);
+                river.bed(bed);
+                supply();
+            } else if (worn && river.measuring) supply();
+            // Measure beside the river for the next speed of the bed. A worn river also needs the original map's sand.
+            const float need = want != bed ? want : worn && river.measuring ? bed : split.bed();
+            if (known(need).empty() && (need != bed || worn)) {
+                if (!trial || trial->bed() != need) trial.reset(), trial = std::make_unique<Trial>(copyMap(*before, need), parameters(need), need);
+            } else trial.reset();
+
+            const double water = speed / double(bed), day = river.beat() * bed / 86400;
+            owed += passed * water;
+            // The card is too slow for this speed, or the game can't take the changes. Skip the time instead of the erosion.
+            if (owed > water) skipped += owed / water - 1, owed = water;
+            const int updates = int(owed / river.beat());
+            bool waited = false;
+            if (updates) {
+                river.load();
+                river.clean(!recycle);
+                if (!recycle) learned = 0, sampling = false;
+                const Timer spent;
+                for (int k = 0; k < updates && !stop && !unloadWanted; ++k) {
+                    // The river waits when the game's ground falls behind, so that it keeps its course.
+                    if (k % 16 == 0 && !solverOnly && (waited = river.waiting() > river.tiles() / 8)) break;
+                    if (spent.ms() > (trial ? 125 : 225)) break;
+                    if (river.measuring && !worn && !sampling && learned >= sampleFrom) sampling = true, river.startMeasuring();
+                    paced([&] { river.update(); });
+                    owed -= river.beat(), days += day, learned += day;
+                }
+                river.store();
+                brought += (river.brought() - broughtBefore) * bed, broughtBefore = river.brought();
+                if (sampling && learned >= Split::days) {
+                    river.hold(), sampling = false;
+                    learn(bed, river.springs);
+                }
+            }
+            rank(w, p, score);
+            const bool all = solverOnly || choose(w, p, score, busy, out);
+            crowded = std::clamp(crowded + (linked && !all ? 1 : -1), 0, 240);
+            if (crowded == 0 || crowded == 240) rough = crowded > 0;
+            p.step = rough || waited ? .10f : step;  // Fewer and larger changes when the game can't keep up.
+            workMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+            riverDays = float(days), bedSpeed = bed, measuringSand = trial || river.measuring;
+            {
+                Lock lock(gate);
+                flowing.assign(w.live.begin(), w.live.end());
+            }
+            if (now < report) continue;
+            const double seconds = (now - report) / 1000. + 10;
+            report = now + 10000;
+            pacedSpeed = float((days - reported) * 86400 / seconds), reported = days;
+            count(w);
+            Lock lock(gate);
+            totals.simulated = int64_t(days * 86400);
+            totals.flowMs = workMs / seconds, workMs = 0;
+            totals.active = river.tiles(), totals.late = int(skipped);
+        }
+    }
+#endif
     void physics() {
         finder = CreateThread(nullptr, 0, [](void* p) -> DWORD {
             try { static_cast<Session*>(p)->find(); } catch (...) {}  // Without it, packed riverbeds wear slowly.
             return 0;
         }, this, 0, nullptr);
         if (finder) SetThreadPriority(finder, THREAD_PRIORITY_LOWEST);
+#ifdef RAK_EROSION_CUDA
+        if (lapse) return timeLapse();
+#endif
 
 #ifdef RAK_EROSION_GPU
         Gpu gpu;
@@ -1030,13 +1337,13 @@ class Session {
                 fills += std::max(0.f, acc);
                 if (acc > 0 && w.f[SEEN][i] <= .002f) dry += acc;
             }
-        const double area = double(frame.dx) * frame.dx;
+        const double area = double(frame.dx) * frame.dx, times = sediment.times, debt = sediment.owed * times;
         Lock lock(gate);
-        totals.water = (water - loan.total()) * area, totals.left = (left - recycler.returned - recycler.repaid) * area;
-        totals.returned = recycler.returned * area, totals.held = recycler.waiting() * area;
-        totals.pending = (cuts + fills + std::abs(sediment.owed)) * area;
+        totals.water = (water * times - loan.total()) * area, totals.left = (left * times - brought - recycler.returned - recycler.repaid) * area;
+        totals.returned = (brought + recycler.returned) * area, totals.held = recycler.waiting() * area;
+        totals.pending = (cuts + fills + std::abs(debt)) * area;
         totals.pendingCuts = cuts * area, totals.pendingFills = fills * area;
-        totals.balance = (fills - cuts - sediment.owed) * area;
+        totals.balance = (fills - cuts - debt) * area;
         totals.dry = dry * area;
         totals.refused = sediment.refused * area;
     }
@@ -1095,10 +1402,10 @@ class Session {
         return writes;
     }
     void begin(World& w, const Params& p, const std::vector<int>& busy, std::vector<int>& ending) {
-        loan.forgive(w, recycler);
+        if (!lapse) loan.forgive(w, recycler);
         count(w);
         const double held = report().water, dropped = drop(w, p, true) * frame.dx * frame.dx;
-        recycler.collect(w, true);
+        if (!lapse) recycler.collect(w, true);
         const auto writes = prioritize(w, busy, ending);
         slowReplies = 0;
         tries.assign(size_t(frame.rows) * frame.cols, 0);
@@ -1194,7 +1501,8 @@ class Session {
 
     // Columns to hand to the simulation thread now. Two passes' worth stay on the way, so that it never runs dry.
     int ahead(const Params& p, const std::vector<int>& busy) const {
-        return std::accumulate(busy.begin(), busy.end(), columnsPerSecond() * p.tick * 2, std::minus<>{});
+        const int most = lapse ? columnsPerSecond() / 2 : columnsPerSecond() * p.tick * 2;
+        return std::accumulate(busy.begin(), busy.end(), most, std::minus<>{});
     }
     // Send the most urgent blocks, within what the game can take. On a co-op link, they take turns. Returns false when some
     // had to wait.

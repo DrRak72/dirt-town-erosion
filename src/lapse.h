@@ -1,0 +1,466 @@
+// Time-lapse erosion: the speed is a time scale, so speed 100 for a day of play follows the course of 100 real days.
+//
+// Water can run faster than real time, and the bed can change by a multiple of what the water moves. The water keeps the
+// river's course the same as in real time, so it makes up as much of the speed as the graphics card allows. The bed makes
+// up the rest, by at most 10. At more than that, the bed would change faster than the water can answer.
+//
+// The springs bring sand, because a real river has flowed over the same kind of ground before it reaches the map. How
+// much differs between maps and between speeds of the bed. So a copy of the map runs for two days of erosion first, and
+// each spring then brings the average share of sand that its river's own water held.
+//
+// The solver needs CUDA and a grid of 1 m cells.
+#pragma once
+#include "gpu.h"
+
+namespace erosion::lapse {
+using cuda_flow::Neighbors;
+using cuda_flow::Slice;
+// The first group must match cuda_flow::Slot, because flow.inl uses those names.
+enum Plane { H, Q, R, S, M, EXPORT_MASS, REM, Z, LIFT, SPEED, MIX, MIXS, SRC, LEVEL, EDGE, PUSHX, PUSHZ, DRAGX, DRAGZ, STIR, ROLLX, ROLLZ, TARGET,
+             C, CM, VX, VZ, PX, PZ, KEEP, SQ, SR, MQ, MR,
+             FULL,     // Depth of the water. H leaves out the part that lies too deep to matter for waves.
+             GROUND,   // Height of the ground in the game.
+             BED,      // GROUND with the changes in ACC.
+             ACC, DEP, DEPS, LAG, ZMIN, KD, TC, GRAVEL, SAND, SHUT, PEAK, SOAK,
+             TAU, TE, SPARE, KT, FALL, EDDY, GAP, DROP, FEED, SPIN, ROUGH, SWEEP,
+             DZ, DS, DM, DDEP, DDS, DLAG,
+             SID,      // Number of the spring in this cell, or -1.
+             OWNER,    // Number of the spring that this water comes from, or -1.
+             DIST,     // Distance to that spring along the water, in cells.
+             UX, UZ, T0, T1, T2, T3, T4, T5, T6, T7, planes };
+constexpr float blank(int plane) {  // The value where there is no tile: a dry wall.
+    return plane == Z || plane == GROUND || plane == BED ? 1e6f : plane == LEVEL ? -1e9f : plane == SID || plane == OWNER ? -1.f : plane == DIST ? 1e9f : 0.f;
+}
+struct Pars {
+    float n2, ws, kdep, tcdep, armor, coarse, side, dx, dtmax, cap, dt;
+    float fast;   // How many times faster than in real time the bed changes.
+    float tick;   // Seconds of water between two updates of the bed.
+    float ahead;  // Most meters by which the bed can differ from the game's ground.
+    float rush;   // Fastest water to allow for in the time step, in cells for each step.
+    int rows, cols, bc;
+    bool commit;  // Without a game: write the changes to the ground at once.
+};
+struct Pace { float deep; unsigned moving, over1, over2, broken; };  // What the next update needs to choose its time step.
+struct Span { int from, to, steps; bool survey; };                   // Some of the small steps of an update.
+struct Course { float flow, sand; };
+struct Device {
+    static constexpr int maxSprings = 4096, maxBatch = 256;
+    float* device{};
+    float *pin{}, *packed{};     // Room for one whole plane on the host and on the card.
+    // Each of these has a copy on the host.
+    struct Tables {
+        Neighbors* tiles;
+        int* where;              // Block of each tile, or -1.
+        int* order;              // Tiles in use, in the order in which the blocks of a launch take turns.
+        // Two words for each tile, with a bit for each cell.
+        unsigned* flags;         // Cells with water.
+        unsigned* marks;         // A note from one pass to a later one.
+        unsigned* wet;           // Cells that need the tile and the ones around it.
+        Pace* pace;
+        int* changed;
+        Course* courses;         // By river.
+        int *roots, *rows;       // By spring: the first spring of its river, and the number of its river.
+        float* shares;           // By spring: the sand that its water brings.
+        double* brought;         // The sand that the springs brought, as a depth summed over cells.
+        int* slots;
+        float* batch;
+    } host{}, gpu{};
+    void *stream{}, *tablesHost{}, *tablesGpu{};
+    int capacity{}, end{1};      // In tiles.
+    int count{};                 // Of tiles in use.
+    int teams{};                 // Blocks in a launch that runs many passes, or 0 if the card can't do that.
+    Slice slice{};
+    Pars pars{};
+    char failure[256]{};
+    bool open(int tiles);
+    void close();
+    bool wait();
+    bool fail(const char* what, int status);
+    bool links();                           // Send the neighbor table and block numbers.
+    bool send(int plane);                   // Whole planes through `pin`.
+    bool fetch(int plane);
+    bool scatter(int count);                // The tiles in host.slots, through host.batch: [tile][plane][64].
+    bool gather(int count);
+    bool sort();                            // Send host.order.
+    bool together() const;                  // Whether one launch can run many passes.
+    bool survey();                          // Fill host.pace and host.wet from planes that changed outside an update.
+    bool water(Span);                       // The small steps, and after the last one the forces on the bed.
+    bool bed();
+    bool finish();                          // Wait, and read host.pace and host.wet.
+    bool trace();                           // Which spring reaches each cell, and how far away it is.
+    bool join(int springs);                 // Fill host.roots.
+    bool course(int rivers, int springs);   // Fill host.courses.
+    bool sendShares(int springs);
+    bool takeBrought();                     // Read host.brought and start over.
+};
+}  // namespace erosion::lapse
+
+#ifndef __CUDACC__
+#include <array>
+#include <bit>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <stdexcept>
+
+namespace erosion {
+// How to reach a speed: seconds of water for each second of play, and how many times faster than in real time the bed
+// changes. The river keeps its real course best with a slow bed, so use the slowest step for which the card can still
+// run the water. In the first two days a river changes the most, so begin one step slower.
+struct Split {
+    static constexpr float steps[] = {1, 2, 5, 10}, usual = 250, days = 2;
+    int step{};
+    static Split of(float speed) {
+        Split s;
+        while (s.step < 3 && speed > usual * steps[s.step]) ++s.step;
+        return s;
+    }
+    float bed() const { return steps[step]; }
+    float start() const { return steps[std::max(0, step - 1)]; }
+};
+
+struct Inlet {
+    int cell;
+    double rate;         // Meters of depth a second, or 1 for a spring that holds a level.
+    double share{};      // Sand by volume in its water.
+};
+
+// One river world on the graphics card. Every member function throws std::runtime_error when the card fails.
+class Lapse {
+    typedef lapse::Device Device;
+    World& w;
+    Device d;
+    std::vector<int> slot, spare;       // Tile of each block, or 0, and tiles without a block.
+    std::vector<float> soak, springOf;  // Host copies of SOAK and SID.
+    std::vector<double> total;          // By spring: sum of the shares measured so far.
+    std::vector<uint8_t> wet;           // The tiles with water when the tiles were last chosen.
+    bool stale = true;                  // The planes changed since the last update.
+    int updates = 0, measures = 0;
+    double brought_ = 0;
+    bool clear = false;
+
+    // Planes that `World` holds too. The game changes the first group, and the solver the second.
+    static constexpr int fromGame[][2] = {{Z, lapse::GROUND}, {K, lapse::KD}, {TC, lapse::TC}, {MIX, lapse::GRAVEL}, {SAND, lapse::SAND}, {ZMIN, lapse::ZMIN},
+                                          {SHUT, lapse::SHUT}, {EDGE, lapse::EDGE}};
+    static constexpr int shared[][2] = {{ACC, lapse::ACC}, {DEP, lapse::DEP}, {DEPS, lapse::DEPS}, {LAG, lapse::LAG}, {PEAK, lapse::PEAK},
+                                        {S, lapse::S}, {M, lapse::M}, {OUT_, lapse::EXPORT_MASS}, {OUT_REM, lapse::REM}};
+    static constexpr int fixed[][2] = {{SRC, lapse::SRC}, {LEVEL, lapse::LEVEL}};
+    static constexpr int results[][2] = {{H, lapse::FULL}, {TE, lapse::TE}};
+
+    void must(bool ok) const { if (!ok) throw std::runtime_error(d.failure); }
+    int corner(int b) const { return w.at(b / w.bc * 8, b % w.bc * 8); }
+    void send(const float* from, int plane) {
+        for (int t = 1; t < d.end; ++t)
+            if (d.host.where[t] >= 0)
+                for (int r = 0, i = corner(d.host.where[t]); r < 8; ++r) std::memcpy(d.pin + t * 64 + r * 8, from + i + r * w.stride, 32);
+        must(d.send(plane));
+    }
+    void fetch(float* to, int plane) {
+        must(d.fetch(plane));
+        for (int t = 1; t < d.end; ++t)
+            if (d.host.where[t] >= 0)
+                for (int r = 0, i = corner(d.host.where[t]); r < 8; ++r) std::memcpy(to + i + r * w.stride, d.pin + t * 64 + r * 8, 32);
+    }
+    template <class Visit> void kept(Visit visit) {  // The planes that a block without a tile keeps on the host.
+        for (const auto& k : shared) visit(w.f[k[0]], k[1]);
+        for (const auto& k : results) if (k[1] == lapse::FULL) visit(w.f[k[0]], k[1]);
+        visit(soak.data(), lapse::SOAK);
+        if (d.pars.commit) visit(w.f[erosion::Z], lapse::GROUND);
+    }
+    // Give each live block a tile, and take back the tiles of the others.
+    bool residency() {  // True if a tile got another block.
+        std::vector<int> gone, fresh;
+        for (int b = 0; b < int(slot.size()); ++b) {
+            if (slot[b] && !w.live[b]) gone.push_back(b);
+            if (!slot[b] && w.live[b]) fresh.push_back(b);
+        }
+        if (gone.empty() && fresh.empty()) return false;
+        const auto batches = [](const std::vector<int>& list, auto go) {
+            for (size_t first = 0; first < list.size(); first += Device::maxBatch) go(&list[first], int(std::min(list.size() - first, size_t(Device::maxBatch))));
+        };
+        const auto tile = [&](int n, int k) { return d.host.batch + (size_t(n) * lapse::planes + k) * 64; };
+        batches(gone, [&](const int* list, int count) {
+            for (int n = 0; n < count; ++n) d.host.slots[n] = slot[list[n]];
+            must(d.gather(count));
+            for (int n = 0; n < count; ++n) {
+                const int b = list[n], i = corner(b);
+                kept([&](float* to, int k) { for (int r = 0; r < 8; ++r) std::memcpy(to + i + r * w.stride, tile(n, k) + r * 8, 32); });
+                for (int r = 0; r < 8; ++r) std::memset(w.f[TE] + i + r * w.stride, 0, 32);
+                for (int k = 0; k < lapse::planes; ++k) std::fill_n(tile(n, k), 64, lapse::blank(k));
+                d.host.where[slot[b]] = -1, spare.push_back(slot[b]), slot[b] = 0;
+            }
+            must(d.scatter(count));
+        });
+        batches(fresh, [&](const int* list, int count) {
+            for (int n = 0; n < count; ++n) {
+                const int b = list[n], i = corner(b);
+                int t = d.end;
+                if (!spare.empty()) t = spare.back(), spare.pop_back();
+                else if (++d.end > d.capacity) throw std::runtime_error("The water covers too much ground for the video memory");
+                slot[b] = t, d.host.where[t] = b, d.host.slots[n] = t;
+                for (int k = 0; k < lapse::planes; ++k) std::fill_n(tile(n, k), 64, lapse::blank(k));
+                const auto fill = [&](const float* from, int k) { for (int r = 0; r < 8; ++r) std::memcpy(tile(n, k) + r * 8, from + i + r * w.stride, 32); };
+                kept(fill);
+                for (const auto& k : fromGame) fill(w.f[k[0]], k[1]);
+                for (const auto& k : fixed) fill(w.f[k[0]], k[1]);
+                fill(springOf.data(), lapse::SID);
+                // The rest of an update that is already running needs these.
+                fill(w.f[erosion::H], lapse::H);
+                for (int c = 0; c < 64; ++c) tile(n, lapse::BED)[c] = tile(n, lapse::Z)[c] = w.bed(i + c / 8 * w.stride + c % 8);
+            }
+            must(d.scatter(count));
+        });
+        const auto at = [&](int y, int x) { return y >= 0 && y < w.br && x >= 0 && x < w.bc ? 64 * slot[size_t(y) * w.bc + x] : 0; };
+        d.host.tiles[0] = {};
+        for (int t = 1; t < d.end; ++t) {
+            const int b = d.host.where[t], y = b / w.bc, x = b % w.bc;
+            if (b < 0) d.host.tiles[t] = {};
+            else d.host.tiles[t] = {at(y, x - 1), at(y, x + 1), at(y - 1, x), at(y + 1, x), at(y - 1, x + 1), at(y + 1, x - 1), at(y + 1, x + 1), at(y - 1, x - 1)};
+        }
+        must(d.links());
+        return true;
+    }
+    // Drop the tiles that dried out, and add the ones next to water. This happens once for each update. Water that gets
+    // through the added tiles before that meets a wall, and goes on with the next update.
+    void refreshTiles() {
+        if (stale) must(d.survey());
+        const auto cells = [&](int t) { return int(std::popcount(d.host.wet[2 * t]) + std::popcount(d.host.wet[2 * t + 1])); };
+        bool same = !stale && int(wet.size()) == d.end;
+        for (int t = 1; t < d.end && same; ++t) same = wet[t] == (cells(t) > 0);
+        if (same) return;
+        const int stride = w.bc + 2;
+        std::vector<uint8_t> grid(size_t(w.br + 2) * stride, 0);
+        const auto at = [&](int b) -> uint8_t& { return grid[size_t(b / w.bc + 1) * stride + b % w.bc + 1]; };
+        wet.assign(d.end, 0);
+        for (int t = 1; t < d.end; ++t)
+            if (const int b = d.host.where[t]; b >= 0) at(b) = uint8_t(cells(t)), wet[t] = at(b) > 0;
+        w.front.clear();
+        for (int by = 0, b = 0; by < w.br; ++by)
+            for (int bx = 0; bx < w.bc; ++bx, ++b) {
+                bool any = false;
+                const uint8_t* own = &at(b);
+                for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) any |= own[dy * stride + dx] != 0;
+                w.live[b] = any;
+                if (any && !*own) w.front.push_back(b);
+            }
+        activeRows(w);
+        if (residency()) wet.clear();  // A tile got another block, so its next flag can't be compared with this one.
+        sort([&](int b) { return at(b); });
+        stale = false;
+    }
+    // Deal the tiles to the blocks of a launch like cards, back and forth from the wettest to the driest, so that all blocks
+    // get about the same number of wet cells.
+    template <class Cells> void sort(Cells cells) {
+        std::array<std::vector<int>, 65> piles;
+        for (int t = 1; t < d.end; ++t) if (const int b = d.host.where[t]; b >= 0) piles[64 - cells(b)].push_back(t);
+        d.count = 0;
+        for (const auto& pile : piles) for (int t : pile) d.host.order[d.count++] = t;
+        for (int k = d.teams; d.teams && k + d.teams <= d.count; k += 2 * d.teams) std::reverse(d.host.order + k, d.host.order + k + d.teams);
+        must(d.sort());
+    }
+    void water(bool survey) {
+        const auto& a = *d.host.pace;
+        const float beat = d.pars.tick, dx = d.pars.dx, wave = std::sqrt(gravity * a.deep);
+        float dt = std::min(.5f * dx / wave, d.pars.dtmax * dx);
+        if (a.over2 * 20ll > a.moving) dt /= 3;
+        else if (a.over1 * 20ll > a.moving) dt /= 2;
+        dt = std::min(dt, .35f * dx / wave);
+        const int n = int(std::ceil(beat / dt));
+        dt = beat / n;
+        auto& c = d.slice;
+        c.dt = dt, c.vdt = dt / dx, c.gdt = gravity * dt / dx, c.gdtn2 = gravity * dt * d.pars.n2, c.fastest = .45f * dx / dt, c.lim = .7f * dx / dt;
+        d.pars.dt = dt;
+        // The game draws between two launches, so none of them may take long.
+        const int longest = std::max(3, 120 / (1 + d.count / (4 * d.teams + 1)));
+        for (int k = 0; k < n; k += longest) must(d.water({k, std::min(n, k + longest), n, survey}));
+        w.dt = dt, w.steps += n;
+    }
+    void supply() {
+        const int count = int(springs.size());
+        if (!count) return;
+        bool changed = false;
+        if (updates % 50 == 0) {
+            must(d.trace());
+            must(d.join(count));
+            std::vector<int> row(count, -1);
+            rivers = 0;
+            for (int k = 0; k < count; ++k) {
+                int& r = row[d.host.roots[k]];
+                if (r < 0) r = rivers++;
+                d.host.rows[k] = r;
+            }
+            changed = true;
+        }
+        if (measuring && updates % 5 == 0) {
+            must(d.course(rivers, count));
+            const double blend = 1 - std::exp(-5. * d.pars.tick / smoothing);
+            ++measures;
+            for (int k = 0; k < count; ++k) {
+                const auto& river = d.host.courses[d.host.rows[k]];
+                const double now = river.flow > 0 ? std::min(.15, double(river.sand) / river.flow) : 0;
+                springs[k].share += (now - springs[k].share) * blend, total[k] += now;
+            }
+            changed = true;
+        }
+        if (changed) {
+            // Springs that share a river bring the same water.
+            std::vector<double> sum(rivers), rate(rivers);
+            for (int k = 0; k < count; ++k) sum[d.host.rows[k]] += springs[k].share * (springs[k].rate + 1e-9), rate[d.host.rows[k]] += springs[k].rate + 1e-9;
+            for (int k = 0; k < count; ++k) d.host.shares[k] = clear ? 0.f : float(sum[d.host.rows[k]] / rate[d.host.rows[k]]);
+            must(d.sendShares(count));
+        }
+    }
+
+  public:
+    static constexpr double smoothing = 600;  // Seconds of water over which the measured share changes.
+    std::vector<Inlet> springs;
+    int rivers = 0;
+    bool measuring = false;  // The springs follow the sand in the river's own water.
+
+    // The world holds the water in H and the ground in Z. `commit` is for a world without a game.
+    Lapse(World& world, const Params& p, float bed, bool commit) : w(world) {
+        d.pars = {p.n2, p.ws, 0, p.tcdep, p.armor, p.coarse, p.side, p.dx, p.dtmax, p.cap, 0, bed, 2, .5f, .35f, w.rows, w.cols, w.bc, commit};
+        d.pars.kdep = defaults(bed).kdep;
+        d.slice.dx = p.dx, d.slice.band = p.band, d.slice.n2 = p.n2, d.slice.nudge = false, d.slice.hasLoad = true;
+        try {
+            must(d.open(int(std::min(w.live.size() + 2, size_t(20000)))));
+        } catch (...) {
+            d.close();
+            throw;
+        }
+        slot.assign(w.live.size(), 0);
+        soak.assign(w.size(), 0);
+        connect();
+    }
+    ~Lapse() { d.close(); }
+    Lapse(const Lapse&) = delete;
+    Lapse& operator=(const Lapse&) = delete;
+
+    // Read the springs. Call again after the water sources change. A spring that stays keeps its share of sand, and a new
+    // one gets the mean.
+    void connect() {
+        std::vector<Inlet> now;
+        springOf.assign(w.size(), -1);
+        for (int y = 0; y < w.rows; ++y)
+            for (int x = 0; x < w.cols; ++x) {
+                const int i = w.at(y, x);
+                const float level = w.f[LEVEL][i];
+                // A level under the ground is a drain.
+                if (w.f[SRC][i] > 0) now.push_back({i, w.f[SRC][i]});
+                else if (level > -1e8f && level > w.f[erosion::Z][i]) now.push_back({i, 1});
+            }
+        if (now.size() > Device::maxSprings) throw std::runtime_error("The map has too many springs");
+        for (int k = 0; k < int(now.size()); ++k) springOf[now[k].cell] = float(k);
+        now.swap(springs);
+        adopt(now);
+        total.assign(springs.size(), 0), measures = 0;
+        updates = 0;  // Trace the rivers again.
+        w.hasLoad = true, stale = true;
+        std::copy_n(w.f[erosion::H], w.size(), w.f[HE]);
+        refresh(w, false);
+        for (const auto& b : slot)  // Water that the host doesn't know about stays.
+            if (b) w.live[&b - slot.data()] = 1;
+        residency();
+        sort([](int) { return 0; });
+        for (const auto& k : fixed) send(w.f[k[0]], k[1]);
+        send(springOf.data(), lapse::SID);
+    }
+    // Bring the sand that was measured for each of these springs. A spring that isn't among them brings the mean.
+    void adopt(const std::vector<Inlet>& from) {
+        double sum = 0, rate = 0;
+        for (const auto& s : from) sum += s.share * s.rate, rate += s.rate;
+        for (auto& s : springs) {
+            const auto same = std::find_if(from.begin(), from.end(), [&](const Inlet& f) { return f.cell == s.cell; });
+            s.share = same != from.end() ? same->share : rate > 0 ? sum / rate : 0;
+        }
+        updates = 0;  // Send them with the next update.
+    }
+    void clean(bool yes) { if (yes != clear) clear = yes, updates = 0; }  // The springs bring no sand.
+    float bed() const { return d.pars.fast; }
+    void bed(float fast) { d.pars.fast = fast, d.pars.kdep = defaults(fast).kdep, stale = true; }
+    // Take the ground and the soil from the world after the game changed them, and give the results back.
+    void load() {
+        for (const auto& k : fromGame) send(w.f[k[0]], k[1]);
+        for (const auto& k : shared) send(w.f[k[0]], k[1]);
+        stale = true;
+    }
+    void store() {
+        for (const auto& k : shared) fetch(w.f[k[0]], k[1]);
+        for (const auto& k : results) fetch(w.f[k[0]], k[1]);
+        if (d.pars.commit) fetch(w.f[erosion::Z], lapse::GROUND);
+        must(d.takeBrought());
+        brought_ += *d.host.brought;
+    }
+    // How far the bed may get ahead of the game's ground, in meters, and the number of cells that are close to that and
+    // that the game still accepts.
+    void ahead(float most) { d.pars.ahead = most; }
+    int waiting() {
+        must(d.fetch(lapse::ACC));
+        int count = 0;
+        for (int t = 1; t < d.end; ++t)
+            if (d.host.where[t] >= 0)
+                for (int k = 0; k < 64; ++k)
+                    if (const float change = d.pin[t * 64 + k]; std::abs(change) > .8f * d.pars.ahead)
+                        count += w.accepts(corner(d.host.where[t]) + k / 8 * w.stride + k % 8, change);
+        return count;
+    }
+    double brought() const { return brought_; }  // The sand from the springs so far, as a depth summed over cells.
+    double beat() const { return d.pars.tick; }  // Seconds of water in each update.
+    int tiles() const { return d.end - 1 - int(spare.size()); }
+    // Advance the water by `beat` seconds, and the bed by `beat` times `bed`.
+    void update(bool erode = true) {
+        refreshTiles();
+        water(!erode);
+        if (erode) supply(), must(d.bed());
+        must(d.finish());
+        updates += erode;
+    }
+    void startMeasuring() { std::fill(total.begin(), total.end(), 0.), measures = 0; }
+    // From now on, each spring brings the average share of sand in its river's water since `startMeasuring`.
+    void hold() {
+        measuring = false;
+        for (size_t k = 0; k < springs.size() && measures; ++k) springs[k].share = total[k] / measures;
+        updates = 0;
+    }
+};
+
+// Copy what a measurement needs: the ground, its soil, and the water. `soil` scales how fast the soil erodes.
+inline std::unique_ptr<World> copyMap(const World& w, float soil = 1) {
+    auto copy = std::make_unique<World>(w.rows, w.cols);
+    for (int k : {Z, H, SRC, LEVEL, EDGE, ZMIN, K, TC, MIX, SAND, SHUT, DEP, DEPS, LAG, ACC}) std::memcpy(copy->f[k], w.f[k], w.size() * 4);
+    for (size_t i = 0; i < w.size(); ++i) copy->f[K][i] *= soil;
+    copy->mark(), copy->prime();
+    return copy;
+}
+
+constexpr double settling = 900;  // Seconds of water that let the currents develop before soil can move.
+// The part of the first two days of erosion that sets what the springs bring. Before it, the river sheds the loose soil
+// that lies in its way.
+constexpr double sampleFrom = Split::days * 3. / 8;
+
+// Measure the sand that each spring brings, on a copy of the map. The springs bring what their river's own water holds.
+class Trial {
+    std::unique_ptr<World> map;
+    Lapse river;
+    int done = 0, calm, from, length;
+
+  public:
+    Trial(std::unique_ptr<World> world, const Params& p, float bed) : map(std::move(world)), river(*map, p, bed, true) {
+        const double beat = river.beat(), days = 86400 / (beat * bed);
+        calm = int(settling / beat), from = calm + int(sampleFrom * days), length = calm + int(Split::days * days);
+        river.measuring = true;
+    }
+    float bed() const { return river.bed(); }
+    double progress() const { return double(done) / length; }
+    const std::vector<Inlet>& springs() const { return river.springs; }
+    // Run one update. Returns true once the measurement is ready.
+    bool step() {
+        if (done == from) river.startMeasuring();
+        river.update(done >= calm);
+        if (++done < length) return false;
+        river.hold();
+        return true;
+    }
+};
+}  // namespace erosion
+#endif
