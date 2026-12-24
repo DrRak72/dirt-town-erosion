@@ -1,5 +1,5 @@
 name = "RakErosion"
-version = "0.8.8"
+version = "0.8.9"
 author = "rak"
 description = "Flowing water wears away dirt, sand, clay, and topsoil. Bends dig their outer banks and build sandbars inside, eddies scour pits around boulders and pools under falls, and mud settles in quiet water. Rock, gravel, and ore stay. Press Control+F1 by default to start or stop. This changes the terrain. In co-op, run it on one player's game."
 loader = "4.0"

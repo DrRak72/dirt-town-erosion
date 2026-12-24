@@ -67,7 +67,7 @@ void reportDeposits(const Ground& ground) {
 
 void performance(const Session& s, const Totals& t) {
     if (!s.frames) return;
-    api->Log(modId, "Performance 0.8.8, %s, %s at %s. %.1f FPS (%.2f ms/frame, %.1f s sampled, baseline %.2f ms). "
+    api->Log(modId, "Performance 0.8.9, %s, %s at %s. %.1f FPS (%.2f ms/frame, %.1f s sampled, baseline %.2f ms). "
              "%lld s simulated, %llu columns written, %.2f ms/frame in terrain writer. "
              "%llu tile updates across %llu writing ticks.",
              s.solverOnly ? "solver only" : "full erosion", s.backend == 1 ? "CUDA" : s.backend == 2 ? "DirectCompute" : "CPU",

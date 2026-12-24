@@ -364,7 +364,7 @@ void settled(const std::vector<Cell>& start, const Totals& t) {
         (d < 0 ? cut : fill) += std::abs(d) / 16;
     }
     std::printf("  off: the water dropped %.1f m3 and carried %.1f away. Cut %.1f m3, settled %.1f, left %.1f, not written %.2f\n", t.dropped, t.carried, cut, fill, t.left, t.pending);
-    CHECK(t.water < .01 && t.dropped > .1 && t.carried > -.01 && (values["speed"] == "10000" || t.carried < .01));
+    CHECK(t.water < .01 && t.dropped > .1 && std::abs(t.carried) < .01);
     CHECK(std::abs((cut - fill) - (t.cut - t.fill)) < .05);
     CHECK(std::abs(cut - fill - t.left) < t.pending + .1);
     CHECK(std::abs(t.cut - t.fill - t.left - t.balance) < .02);
@@ -986,7 +986,7 @@ void hosting(Water& water, const std::vector<Cell>& first) {
 }
 
 // At the highest speed, the soil still balances and the limits still hold. Three minutes in, the water carries more soil
-// than its channel has room for, so stopping leaves part of it to the river.
+// than its channel has room for. Most of it is on loan (see loan.h), so stopping leaves nothing to the river.
 void fastest(Water& water, const std::vector<Cell>& first) {
     values["speed"] = "10000";
     begin();
@@ -996,12 +996,11 @@ void fastest(Water& water, const std::vector<Cell>& first) {
     CHECK(session->columnsPerSecond() * defaults().tick >= 64000);
     const auto played = run(water, 180);
     inspect(first, played.t, 10. / 180);
-    CHECK(played.t.cut > 1000);
+    CHECK(played.t.cut > 1000 && played.t.water < .05 * played.t.cut);
     int worst = 0;
     const auto t = unload(worst);
     settled(first, t);
     CHECK(worst <= 62000 && played.worst <= 62000);
-    CHECK(t.carried > 1);
     std::printf("  thickest layer during stop %.3f m in %d s\n", largestLayer, unloadSeconds);
     // Don't put a cliff at the edge of an 8 m block while its neighbor waits.
     CHECK(largestLayer > 0 && largestLayer < .151f);

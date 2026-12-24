@@ -1,5 +1,5 @@
 // Checks that soil which leaves the map returns to its own river, without loss and without building a mound.
-#include "../src/recycle.h"
+#include "../src/loan.h"
 #include <atomic>
 #include <cstdio>
 #include <thread>
@@ -17,7 +17,8 @@ struct Rivers : World {
     std::vector<float> original;
     Params p = defaults(10000);
     Recycler recycler;
-    bool feeding = true;
+    Loan loan;
+    bool feeding = true, lending = true;
     int ticks{};
 
     Rivers(int length, int count) : World(length, lane * count), original(size()) {
@@ -48,6 +49,7 @@ struct Rivers : World {
             recycler.collect(*this);
             if (feeding) recycler.feed(*this, p);
             plan(*this, p);
+            if (lending) loan.settle(*this, p, recycler);
             soften(*this, p);
             commit(*this, p);
         }
@@ -56,8 +58,9 @@ struct Rivers : World {
         for (int y = 0; y < rows; ++y)
             for (int x = 0; x < cols; ++x) visit(at(y, x), x / lane);
     }
+    // Less the borrowed soil, which never came out of the ground.
     double exportedSoil() const {
-        double sum = 0;
+        double sum = -recycler.repaid;
         each([&](int i, int) { sum += exported(i); });
         return sum;
     }
@@ -66,11 +69,11 @@ struct Rivers : World {
         each([&](int i, int r) { sum += r == river ? f[field][i] : 0; });
         return sum;
     }
-    // The ground's loss, less the soil in the water, off the map, and waiting. Nothing may appear or vanish.
+    // The ground's loss, less the soil in the water that isn't on loan, off the map, and waiting. Nothing may appear or vanish.
     double error() const {
         double sum = 0;
         each([&](int i, int) { sum += double(original[i]) - f[Z][i] - f[ACC][i] - f[S][i] - f[M][i]; });
-        return sum - (exportedSoil() - recycler.returned);
+        return sum + loan.total() - (exportedSoil() - recycler.returned);
     }
     double lost() const {
         double sum = 0;
@@ -204,7 +207,7 @@ void ownRiver() {
     CHECK(other > 0);
     w.spring(1, 0);
     w.recycler.connect(w);
-    CHECK(w.recycler.sources.size() == 32 && std::abs(w.recycler.strayed.mud - other) < 1e-3);
+    CHECK(w.recycler.sources.size() == 32 && std::abs(w.recycler.strayed.mud - other) < 1e-5 * other);
     w.recycler.feed(w, w.p);
     CHECK(w.recycler.strayed.mud == 0 && w.load(M, 0) > 0);
     w.spring(0, 0);
@@ -293,6 +296,7 @@ void nearestFirst() {
 // Erosion stops at a high speed. The soil that the river takes away then waits for the springs too.
 void stopping() {
     Rivers w(120, 1);
+    w.lending = false;
     w.spring(0, 4);
     w.start();
     w.run(300);
@@ -304,12 +308,85 @@ void stopping() {
     CHECK(std::abs(w.recycler.waiting() - (w.exportedSoil() - w.recycler.returned)) < .01);
     CHECK(std::abs(w.error()) < .5);
 }
+// At a high speed, the water needs far more soil than a real river to fill it. Lend it that soil, so that the bed keeps
+// its height, and take back every bit when erosion slows down or stops.
+void borrowed() {
+    Rivers paid(200, 1), lent(200, 1);
+    paid.lending = false;
+    const auto wear = [](Rivers* w) { w->spring(0, 4), w->start(), w->run(900); };
+    {
+        std::jthread other(wear, &paid);
+        wear(&lent);
+    }
+    const auto water = [](const Rivers& w) { return w.load(S, 0) + w.load(M, 0); };
+    const double real = realCarry / lent.p.cmax, owed = lent.loan.total(), full = water(lent);
+    std::printf("  at speed 10,000, the ground lost %.0f m3 with a loan of %.0f and %.0f m3 without one\n", lent.lost(), owed, paid.lost());
+    CHECK(lent.lost() < .9 * paid.lost() && water(paid) > .2 * paid.lost());
+    CHECK(std::abs(owed - (1 - real) * full) < .05 * full);
+    CHECK(std::abs(lent.error()) < .5 && std::abs(paid.error()) < .5);
+    // Slow down. The water drops most of its load, and none of it was real.
+    const double ground = lent.lost();
+    lent.p = defaults(20);
+    lent.each([&](int i, int) { lent.f[K][i] /= 500; });
+    lent.run(600);
+    std::printf("  after 10 minutes at speed 20, it lost %.0f m3 and owes %.2f\n", lent.lost(), lent.loan.total());
+    CHECK(lent.loan.total() < .05 * owed && std::abs(lent.lost() - ground) < .1 * owed);
+    CHECK(shape(lent).highest < .5 && std::abs(lent.error()) < .5);
+}
+
+// Stop at a high speed. Only real soil settles, and nothing is left on loan.
+void stopLending() {
+    Rivers w(120, 1);
+    w.spring(0, 4);
+    w.start();
+    w.run(300);
+    const double load = w.load(S, 0) + w.load(M, 0), owed = w.loan.total();
+    w.loan.forgive(w, w.recycler);
+    const double left = w.load(S, 0) + w.load(M, 0);
+    std::printf("  at a stop, the water holds %.0f m3, and %.0f of it is real\n", load, left);
+    CHECK(owed > .9 * load && left < .1 * load && std::abs(w.loan.total()) < .01 && std::abs(w.error()) < .5);
+    drop(w, w.p);
+    w.recycler.collect(w, true);
+    CHECK(w.load(S, 0) + w.load(M, 0) == 0 && std::abs(w.error()) < .5);
+}
+
+// At speed 200 or less, the loan changes nothing.
+void slow() {
+    Rivers with(80, 1), without(80, 1);
+    without.lending = false;
+    for (Rivers* w : {&with, &without}) {
+        w->p = defaults(200);
+        w->each([&](int i, int) { w->f[K][i] /= 50; });
+        w->spring(0, 4), w->start(), w->run(300);
+    }
+    CHECK(with.loan.total() == 0 && with.lost() > 1);
+    for (int k : {Z, ACC, S, M, DEP}) CHECK(!std::memcmp(with.f[k], without.f[k], with.size() * 4));
+}
+
+// A large river that fills up doesn't change a small one beside it.
+void separateLoans() {
+    Rivers alone(120, 2), both(120, 2);
+    for (Rivers* w : {&alone, &both}) {
+        w->spring(0, 1), w->start(), w->run(600);
+        if (w == &both) w->spring(1, 8), w->recycler.connect(*w);
+        w->run(120);
+    }
+    const auto ground = [](const Rivers& w) {
+        double sum = 0;
+        w.each([&](int i, int river) { sum += river ? 0 : double(w.original[i]) - w.f[Z][i] - w.f[ACC][i]; });
+        return sum;
+    };
+    std::printf("  a small river lost %.1f m3 alone, and %.1f beside a large one that fills up\n", ground(alone), ground(both));
+    CHECK(ground(alone) > 10 && std::abs(ground(both) - ground(alone)) < .05 * ground(alone));
+    CHECK(both.load(S, 1) + both.load(M, 1) > 100 && std::abs(both.error()) < .5);
+}
 }  // namespace
 
 int main() {
     {
         std::vector<std::jthread> crew;
-        for (auto check : {steady, builtUp, carving, ownRiver, confluence, levelSpring, nearestFirst, stopping})
+        for (auto check : {steady, builtUp, carving, ownRiver, confluence, levelSpring, nearestFirst, stopping, borrowed, stopLending,
+                           slow, separateLoans})
             crew.emplace_back(check);
     }
     std::puts(failures ? "recycle: FAILED" : "recycle: passed");

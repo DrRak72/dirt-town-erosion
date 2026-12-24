@@ -6,7 +6,7 @@
 #include "budget.h"
 #include "ground.h"
 #include "link.h"
-#include "recycle.h"
+#include "loan.h"
 #include "soilfile.h"
 #include "transfer.h"
 #ifdef RAK_EROSION_GPU
@@ -48,7 +48,7 @@ struct Totals {
     double gpuMs{}, gpuWaitMs{};
 #endif
     double cut{}, fill{};            // Cubic meters that reached the game.
-    double water{}, left{};          // Cubic meters of soil in the water, and off the map, less what came back.
+    double water{}, left{};          // Cubic meters of soil in the water, less the loan, and off the map, less what came back.
     double returned{}, held{};       // Cubic meters put back at the springs, and waiting for its turn.
     double pending{};                // Cubic meters planned and not written yet, as an absolute sum.
     double pendingCuts{}, pendingFills{};  // Terrain changes alone, excluding sediment corrections.
@@ -291,6 +291,7 @@ class Session {
     Totals totals{};                 // Guarded by `gate`.
     SedimentBudget sediment;         // Physics thread only.
     Recycler recycler;               // Physics thread only.
+    Loan loan;                       // Physics thread only.
     Turns turns;                     // Physics thread only.
     std::deque<Sample> inbox;       // Guarded by `gate`: simulation thread to worker.
     std::vector<Job> jobs;           // Guarded by `gate`: worker to simulation thread.
@@ -993,6 +994,7 @@ class Session {
             recycler.collect(w);
             if (recycle) recycler.feed(w, p);
             plan(w, p);
+            loan.settle(w, p, recycler);
             soften(w, p);
             settle(w, p, score);
             // Keep the normal flow and sediment work. Predictions stay in ACC,
@@ -1030,7 +1032,7 @@ class Session {
             }
         const double area = double(frame.dx) * frame.dx;
         Lock lock(gate);
-        totals.water = water * area, totals.left = (left - recycler.returned) * area;
+        totals.water = (water - loan.total()) * area, totals.left = (left - recycler.returned - recycler.repaid) * area;
         totals.returned = recycler.returned * area, totals.held = recycler.waiting() * area;
         totals.pending = (cuts + fills + std::abs(sediment.owed)) * area;
         totals.pendingCuts = cuts * area, totals.pendingFills = fills * area;
@@ -1093,6 +1095,7 @@ class Session {
         return writes;
     }
     void begin(World& w, const Params& p, const std::vector<int>& busy, std::vector<int>& ending) {
+        loan.forgive(w, recycler);
         count(w);
         const double held = report().water, dropped = drop(w, p, true) * frame.dx * frame.dx;
         recycler.collect(w, true);

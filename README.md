@@ -4,7 +4,7 @@ A client-side erosion mod for Dirt Town. Rivers wear away soft ground and drop i
 
 **This mod changes the terrain in your save.** Back up the save before you try it.
 
-Version 0.8.8 keeps a muddy plume narrow whichever way the river runs. In tests of shallow water at 22.5 degrees to the grid, 0.8.7 made the plume 10% too wide on the 25 cm grid and 17% on the 1 m grid. Both are now within 1%. Thin water on a steep slope also runs at the right depth and pulls on the bed with its full force. In 0.8.7, a 5 cm stream on a 1:5 slope ran 38% too deep on the 1 m grid, with less than half of the force. Pools below steep reaches now stop near the depth of measured ones. In a test with water at 6.8 m/s, 0.8.7 dug 8.8 m into the bed in two minutes at speed 10,000. Now the pool is 6.0 m deep, and measured pools reach about 4.4 m. DirectCompute reaches the same result with less GPU work, and it hands the GPU back to the game more often. On a recorded Valley run with an RTX 3080 Ti, the average burst fell from 2.8 to 0.18 ms. Everything else works as it did in [0.8.7](https://github.com/DrRak72/dirt-town-erosion/releases/tag/v0.8.7). Thanks to phiresky for the [DirectCompute changes](https://github.com/DrRak72/dirt-town-erosion/pull/2) in this version, and for [earlier improvements](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing on AMD and Intel GPUs.
+Version 0.8.9 stops rivers from digging too deep at speeds over 200. At those speeds the water can hold up to 50 times as much soil. In 0.8.8 nearly all of that soil came out of the riverbed and stayed in the water. In an offline run of Valley at speed 10,000, 0.8.8 cut 102,968 m³ in 20 minutes and settled 3,110, which left the riverbed 2.1 m lower on average. 0.8.9 cuts 27,612 m³ and settles 22,872, and the riverbed's average height changes by less than 10 cm. Rivers still dig pools and build bars. At speeds of 200 or less, nothing changes. Everything else works as it did in [0.8.8](https://github.com/DrRak72/dirt-town-erosion/releases/tag/v0.8.8). Thanks to phiresky for the [DirectCompute changes](https://github.com/DrRak72/dirt-town-erosion/pull/2) in 0.8.8, and for [earlier improvements](https://github.com/DrRak72/dirt-town-erosion/pull/1) to map preparation, progress indicators, DirectCompute, and terrain writes. The integrated build still needs testing on AMD and Intel GPUs.
 
 ## What you need
 
@@ -81,9 +81,11 @@ The key and the speed are in `mod_configs\rak_erosion.ini`. You can also install
 
 Speed changes how much the water erodes and how much it can carry. The game still runs water and gravity in real time, so at high speeds the channel can change before the water catches up. Don't read the number as years.
 
+At speeds over 200, it takes far more soil to fill the water than a real river carries. The mod lends the water the extra soil, so your riverbed doesn't pay for it. At 10,000, the riverbed supplies 2% of what's in the water. When the water clears, only that share settles as new ground. Borrowed soil that flows off the map comes out of the soil that waits for the springs. The log leaves borrowed soil out of the amount in the water.
+
 ### What happens when you stop
 
-Sand and mud settle wherever the water has carried them. At high speeds the water can be holding more than the channel has room for, so the mod normally deposits up to half the water depth, or the unscaled share of the load if that's larger. Slowing down right before you stop doesn't change that for soil that's already in the water.
+Sand and mud settle wherever the water has carried them. Soil that the mod lent to the water at a high speed disappears first. The rest can still be more than the channel has room for, so the mod normally deposits up to half the water depth, or the unscaled share of the load if that's larger. Slowing down right before you stop doesn't change that for soil that's already in the water.
 
 In an open river, the excess goes off the map. The mod checks that there's a wet path to an exit, and current over a waterfall counts. In a closed basin, it uses up the space in the same pool first. It reports leftover suspended soil and skipped terrain changes separately.
 
@@ -192,6 +194,7 @@ Other tests cover the following cases.
 - A dam break onto a dry, rough bed. Its front must land close to that of a separate, finer solver.
 - Sediment conservation, grain sorting, settling rates, saturation and drainage, downhill transport, gravity in still water, protected wedges, and thin or mixed deposits.
 - Awkward cases, such as drying shorelines, a diagonal sandbar, repeated cuts and deposits on a sloping 25 cm bed, cuts and fills at the gravel line at the same time, speed changes, blocked writes, and soil that returns to the springs.
+- Soil that the mod lends to the water, through a speed change and a stop. Every bit must come back, and nothing may change at speed 200.
 
 The `eddies` test compares gusts, sand roughness, a narrow slot, a drowned drop, a hydraulic jump, a pool below a steep slope, a pillar, and two mirrored bends with published values. It also checks that a straight river stays wide, that eddies never create soil, and that the number of threads doesn't change the result.
 

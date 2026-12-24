@@ -39,6 +39,7 @@ class Recycler {
         double mix = .25;  // Share of sand in the soil that this spring's water took away last.
     };
     double returned{};  // Soil put back into the water so far.
+    double repaid{};    // Borrowed soil that left the map, and was taken off the waiting soil.
     std::vector<float> original;  // The map's own ground at each cell of the world. Set it before `feed`.
 
     double waiting() const {
@@ -187,6 +188,20 @@ class Recycler {
                 sources[k].sand += from.sand * share, sources[k].mud += from.mud * share;
             }
     }
+
+    // Take up to `amount` of the waiting soil to repay a loan (see loan.h).
+    double withdraw(Source& s, double amount) {
+        const double have = s.sand + s.mud, taken = std::clamp(amount, 0., std::max(0., have));
+        if (!(taken > 0)) return 0;
+        const double left = 1 - taken / have;
+        s.sand *= left, s.mud *= left;
+        repaid += taken;
+        return taken;
+    }
+    // The spring whose water last reached a cell, or -1.
+    int spring(int cell) const { return owner[cell]; }
+    // One spring that stands for all the springs of the same river.
+    int river(int spring) { return root(spring); }
 
     std::vector<Source> sources;   // By cell, in rising order.
     Source strayed{-1, 0, false};  // Soil that left through water no spring has reached.
