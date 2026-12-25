@@ -1,4 +1,7 @@
 // Both device compilers use these passes. Keep the order of operations and explicit fused products.
+#ifndef DRAINS
+#define DRAINS(i) 1.f  // How much of the soil in the water that a cell removes to hold its level leaves the map.
+#endif
 FLOW Neighbors neighbors(VIEW int i) {
     const Neighbors b = TILES[i >> 6];
     int n = i & 63, x = n & 7, y = n >> 3;
@@ -287,7 +290,8 @@ KERNEL(update) {
                 h = want;
         }
         if (lose > 0 && full > 0) {
-            const float ratio = fminf(1.f, divide(lose, full)), a = ratio * sand * (lv > -1e8f ? 1.f : v(SPEED, i)), b = ratio * mud;
+            const bool held = lv > -1e8f;
+            const float ratio = fminf(1.f, divide(lose, full)), a = ratio * sand * (held ? DRAINS(i) : v(SPEED, i)), b = ratio * mud * (held ? DRAINS(i) : 1.f);
             sand -= a;
             mud -= b;
             h -= fminf(lose, h);

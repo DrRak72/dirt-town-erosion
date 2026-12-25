@@ -43,6 +43,9 @@ struct Pars {
 struct Pace { float deep; unsigned moving, over1, over2, broken; };  // What the next update needs to choose its time step.
 struct Span { int from, to, steps; bool survey; };                   // Some of the small steps of an update.
 struct Course { float flow, sand; };
+// The water that leaves all cells of a pool together, the water that leaves the ones with an outflow, and the share of
+// the water taken from the others that is lost to the river.
+struct Pool { float net, out, lost; };
 struct Device {
     static constexpr int maxSprings = 4096, maxBatch = 256;
     static inline size_t reserve = size_t(1536) << 20;  // Bytes of video memory to leave for the renderer.
@@ -62,6 +65,8 @@ struct Device {
         Course* courses;         // By river.
         int *roots, *rows;       // By spring: the first spring of its river, and the number of its river.
         float* shares;           // By spring: the sand that its water brings.
+        int* pools;              // By spring that holds a level: the first spring of its pool. Otherwise -1.
+        Pool* flows;             // By pool.
         double* brought;         // The sand that the springs brought, as a depth summed over cells.
         int* slots;
         float* batch;
@@ -92,6 +97,7 @@ struct Device {
     bool join(int springs);                 // Fill host.roots.
     bool course(int rivers, int springs);   // Fill host.courses.
     bool sendShares(int springs);
+    bool sendPools(int springs);
     bool takeBrought();                     // Read host.brought and start over.
 };
 }  // namespace erosion::lapse
@@ -313,6 +319,23 @@ class Lapse {
         }
     }
 
+    // Neighboring springs that hold a level are one pool.
+    void findPools() {
+        std::fill_n(d.host.pools, springs.size(), -1);
+        std::vector<int> open;
+        const auto visit = [&](int cell, int pool) {
+            const int k = int(springOf[cell]);
+            if (k >= 0 && d.host.pools[k] < 0 && !(w.f[SRC][cell] > 0)) d.host.pools[k] = pool, open.push_back(cell);
+        };
+        for (int k = 0; k < int(springs.size()); ++k)
+            for (visit(springs[k].cell, k); !open.empty();) {
+                const int i = open.back(), pool = d.host.pools[int(springOf[i])];
+                open.pop_back();
+                for (int j : {i - 1, i + 1, i - w.stride, i + w.stride}) visit(j, pool);
+            }
+        must(d.sendPools(int(springs.size())));
+    }
+
   public:
     static constexpr double smoothing = 600;  // Seconds of water over which the measured share changes.
     std::vector<Inlet> springs;
@@ -355,6 +378,7 @@ class Lapse {
         for (int k = 0; k < int(now.size()); ++k) springOf[now[k].cell] = float(k);
         now.swap(springs);
         adopt(now);
+        findPools();
         total.assign(springs.size(), 0), measures = 0;
         updates = 0;  // Trace the rivers again.
         w.hasLoad = true, stale = true;

@@ -52,6 +52,13 @@ FLOW float divide(float a, float b) { return a / b; }
 #define TILES v.tiles
 #define INDEX
 #define KERNEL(name) FLOW void name(View v, int i, unsigned* flags = nullptr)
+// The pool of a cell that holds a level, or -1. Sloshing in a pool takes no soil off the map, but a drain takes all of it.
+FLOW int poolOf(const View& v, int i) { return v(SID, i) < 0 ? -1 : v.t.pools[int(v(SID, i))]; }
+FLOW float drains(const View& v, int i) {
+    const int k = poolOf(v, i);
+    return k < 0 ? 1 : v.t.flows[k].lost;
+}
+#define DRAINS(i) drains(v, i)
 #include "flow.inl"
 #define CELLS(name) FLOW void name(const View& v, int i)
 #define EACH const int i = 64 + int(blockIdx.x * blockDim.x + threadIdx.x); if (i >= v.p.end) return
@@ -235,12 +242,13 @@ template <int only> __global__ void waterPasses(View view, Span s) {
 }
 // A round of slides is as much as falls in real time during an update, so `slides` is how many times faster the bed is.
 // In a launch for one pass, it's the number of the round instead.
-constexpr int slideStart = 6, slideEnd = 10, bedCount = 12;
+constexpr int slideStart = 7, slideEnd = 11, bedCount = 13;
 template <int only> __global__ void bedPasses(View view, int slides) {
     Crew<only> run(view);
     const View& v = run.v;
-    run([&](int i) { upstreamCells(v, i, v.t.shares, v.t.brought); });
-    run([&](int i) { mixFaces(v, i); });
+    run([&](int i) { poolCells(v, i); });
+    run([&](int i) { upstreamCells(v, i); });
+    run([&](int i) { mixFaces(v, i), nextPool(v, i); });
     run([&](int i) { mixCells(v, i), planDrains(v, i), soak(v, i); });
     run([&](int i) { planBanks(v, i); });
     run([&](int i) { planShares(v, i); });
@@ -341,7 +349,7 @@ bool Device::open(int tiles) {
         };
         take(t.tiles, capacity), take(t.where, capacity), take(t.order, capacity), take(t.flags, 2 * size_t(capacity)), take(t.marks, 2 * size_t(capacity));
         take(t.pace, 1), take(t.wet, 2 * size_t(capacity)), take(t.changed, 1), take(t.courses, maxSprings);
-        take(t.roots, 2 * maxSprings), take(t.rows, maxSprings), take(t.shares, maxSprings), take(t.brought, 1);
+        take(t.roots, 2 * maxSprings), take(t.rows, maxSprings), take(t.shares, maxSprings), take(t.pools, maxSprings), take(t.flows, maxSprings), take(t.brought, 1);
         take(t.slots, maxBatch), take(t.batch, size_t(maxBatch) * planes * 64);
         return size_t(at - base);
     };
@@ -499,6 +507,11 @@ bool Device::course(int rivers, int springs) {
 }
 bool Device::sendShares(int springs) {
     TOGPU(shares, springs);
+    return wait();
+}
+bool Device::sendPools(int springs) {
+    TOGPU(pools, springs);
+    CHECK(cudaMemsetAsync(gpu.flows, 0, maxSprings * sizeof *gpu.flows, WORK));
     return wait();
 }
 bool Device::takeBrought() {

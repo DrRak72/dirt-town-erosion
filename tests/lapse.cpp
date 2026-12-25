@@ -169,31 +169,59 @@ void dry() {
     CHECK(river.springs.size() > 5 && water > 100);
 }
 
-// The walls of a pond that are too steep to stand slide as far in the same river time, whatever the speed of the bed. The
-// water covers them, because slides at the edge of a small pond also make waves, and a fast bed makes higher ones.
-double slid(float bed) {
-    constexpr int size = 96;
-    auto map = std::make_unique<World>(size, size);
-    for (int y = 0; y < size; ++y)
-        for (int x = 0; x < size; ++x) {
+// A pond with walls that are too steep to stand.
+constexpr int pondSize = 96;
+std::unique_ptr<World> pond(float bed, float level) {
+    auto map = std::make_unique<World>(pondSize, pondSize);
+    for (int y = 0; y < pondSize; ++y)
+        for (int x = 0; x < pondSize; ++x) {
             const int i = map->at(y, x);
             map->f[Z][i] = std::min(24.f, 2.5f * std::max(0.f, std::hypot(x - 47.5f, y - 47.5f) - 12));
-            map->f[ZMIN][i] = -10, map->f[H][i] = 30 - map->f[Z][i];
+            map->f[ZMIN][i] = -10, map->f[H][i] = std::max(0.f, level - map->f[Z][i]);
             map->f[K][i] = .0085f / 1600 * bed, map->f[TC][i] = 3.3f, map->f[SAND][i] = .25f, map->f[LEVEL][i] = -1e9f;
         }
     map->mark(), map->prime();
-    const std::vector<float> start(map->f[Z], map->f[Z] + map->size());
-    Lapse pond(*map, settings(bed), bed, true);
-    for (int k = int(1200 / (pond.beat() * bed)); k > 0; --k) pond.update();
-    pond.store();
+    return map;
+}
+double dug(const World& map, const std::vector<float>& start) {
     double cut = 0;
-    for (size_t i = 0; i < map->size(); ++i) cut += std::max(0., double(start[i]) - map->f[Z][i] - map->f[ACC][i]);
+    for (size_t i = 0; i < map.size(); ++i) cut += std::max(0., double(start[i]) - map.f[Z][i] - map.f[ACC][i]);
     return cut;
+}
+// The walls slide as far in the same river time, whatever the speed of the bed. The water covers them, because slides at
+// the edge of a small pond also make waves, and a fast bed makes higher ones.
+double slid(float bed) {
+    const auto map = pond(bed, 30);
+    const std::vector<float> start(map->f[Z], map->f[Z] + map->size());
+    Lapse water(*map, settings(bed), bed, true);
+    for (int k = int(1200 / (water.beat() * bed)); k > 0; --k) water.update();
+    water.store();
+    return dug(*map, start);
 }
 void slides() {
     const double real = slid(1), quick = slid(10);
     std::printf("  a steep pond wall slides %.0f m3 in real time and %.0f m3 at ten times the speed\n", real, quick);
     CHECK(real > 100 && std::abs(quick / real - 1) < .05);
+}
+
+// A spring can hold a level over many cells. Waves between those cells bring no sand and take no soil off the map.
+void pools() {
+    const auto map = pond(10, 16);
+    for (int y = 0; y < pondSize; ++y)
+        for (int x = 0; x < pondSize; ++x)
+            if (std::hypot(x - 47.5f, y - 47.5f) < 14) map->f[LEVEL][map->at(y, x)] = 16;
+    map->mark(), map->prime();
+    const std::vector<float> start(map->f[Z], map->f[Z] + map->size());
+    Lapse water(*map, settings(10), 10, true);
+    CHECK(water.springs.size() > 500);
+    for (auto& s : water.springs) s.share = .01;
+    for (int k = 0; k < 300; ++k) water.update();
+    water.store();
+    double left = 0;
+    for (size_t i = 0; i < map->size(); ++i) left += map->exported(int(i)) * 10;
+    const double cut = dug(*map, start), brought = water.brought() * 10;
+    std::printf("  in a closed pool, slides move %.0f m3, the springs bring %.1f, and %.1f leaves\n", cut, brought, left);
+    CHECK(cut > 1000 && brought < .02 * cut && left < .01 * cut);
 }
 
 // The bed waits at the limit when the game doesn't take the changes.
@@ -222,6 +250,7 @@ int main() try {
     switched();
     dry();
     slides();
+    pools();
     limit();
     std::puts("lapse: passed");
 } catch (const std::exception& e) {

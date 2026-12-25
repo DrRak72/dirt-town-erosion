@@ -75,13 +75,37 @@ __global__ void courseCells(View v, const int* rows, Course* sums) {
     Course& river = sums[rows[int(v(OWNER, i))]];
     atomicAdd(&river.flow, q), atomicAdd(&river.sand, v(S, i) * v(SPEED, i) / h * q);
 }
-// Water enters with the sand that its river picked up before the map, as a share of the discharge.
-FLOW void upstreamCells(const View& v, int i, const float* shares, double* brought) {
-    const int k = int(v(SID, i));
-    if (k < 0) return;
+// Neighboring springs that hold a level are a pool. To hold it, some of its cells add water while others remove it, but
+// that only moves water around the pool. Its soil stays, and only what all cells add or remove together is a river's.
+// The sums fade over a few minutes, so waves between the pool and other water cancel out too.
+constexpr float poolMemory = 600;  // Seconds of water.
+FLOW float outflow(const View& v, int i) {
     const Neighbors n = neighbors(v, i);
-    const float net = (v(Q, i) - v(Q, n.left) + v(R, i) - v(R, n.up)) / v.q.dx;  // Of a spring that holds a level.
-    const float sand = (v(SRC, i) > 0 ? v(SRC, i) : fmaxf(0.f, net)) * v.q.tick * shares[k];
+    return (v(Q, i) - v(Q, n.left) + v(R, i) - v(R, n.up)) / v.q.dx;
+}
+CELLS(poolCells) {
+    const int k = poolOf(v, i);
+    if (k < 0) return;
+    const float net = outflow(v, i);
+    atomicAdd(&v.t.flows[k].net, net), atomicAdd(&v.t.flows[k].out, fmaxf(0.f, net));
+}
+CELLS(nextPool) {
+    const int k = poolOf(v, i);
+    if (k < 0 || k != int(v(SID, i))) return;
+    Pool& all = v.t.flows[k];
+    const float keep = expf(-v.q.tick / poolMemory);
+    all = {all.net * keep, all.out * keep, all.net < 0 ? all.net / (all.net - all.out) : 0};
+}
+// Water enters with the sand that its river picked up before the map, as a share of the discharge.
+CELLS(upstreamCells) {
+    const int k = int(v(SID, i)), pool = poolOf(v, i);
+    if (k < 0) return;
+    float water = v(SRC, i);
+    if (pool >= 0) {
+        const Pool all = v.t.flows[pool];
+        water = all.net > 0 ? fmaxf(0.f, outflow(v, i)) * fminf(1.f, all.net / all.out) : 0;
+    }
+    const float sand = water * v.q.tick * v.t.shares[k];
     v(S, i) += sand;
-    atomicAdd(brought, double(sand));
+    atomicAdd(v.t.brought, double(sand));
 }
