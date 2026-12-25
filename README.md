@@ -84,7 +84,7 @@ In the time lapse, speed is how many times faster than in real time the river ag
 
 A river changes the most in its first two days. On a map that nobody has changed, the bed starts at its real speed and takes the steps in the table up at river days 0.05, 0.2, and 2. This keeps the river on its course.
 
-The graphics card, the frame rate, or the game's terrain can hold a fast river back. When that happens, the river skips time and never erosion. It ages more slowly than you asked, but it takes the same course. On an RTX 3080 Ti, the first day of Valley at 5,000 took 26 seconds, because the game needs time to take all of the changes. Maps with more water reach lower speeds: Stonefall reached about 900 and Quackistan about 230.
+The graphics card, the frame rate, or the game's terrain can hold a fast river back. When that happens, the river skips time and never erosion. It ages more slowly than you asked, but it takes the same course. On an RTX 3080 Ti, the first day of Valley at 5,000 took 50 seconds, because the game needs time to take all of the changes. Maps with more water reach lower speeds: Stonefall reached about 900 and Quackistan about 230.
 
 With the other solvers, speed changes only how fast the water erodes and how much soil it can carry. The game runs the water in real time, so at high speeds the channel can change before the water catches up. Don't read that speed as time. Above 200 the mod also lends the water extra soil, because a real river couldn't carry enough. The log leaves borrowed soil out of the amount in the water.
 
@@ -256,7 +256,7 @@ The time lapse keeps the water, the soil in it, and the bed on the card, in `src
 - Mud settles only where the force on the bed is under 0.1 pascals.
 - Up to speed 250, the bed changes at its real rate for each second of water. Above that, each update counts 2, 5, or 10 times, which is the morphological factor in [Delft3D-FLOW](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf). Factors over 10 change the river's course, so the mod doesn't use them.
 
-I tuned it against a run of Valley in real time for 20 river days. At speed 5,000, the map lost 1% more soil than in real time over the first two days, and 4% less from day 2 to day 8. At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. No other map has a real-time run to compare with yet.
+I tuned it against a run of Valley in real time for 20 river days. At speed 5,000, the map lost 4% more soil than in real time over the first two days, and the same amount from day 2 to day 4. On Stonefall, the difference stayed within 1% for four days, without any more tuning. At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. I haven't compared any other map with a real-time run yet.
 
 The mod gives the card the game's ground four times a second and writes the changes back, the largest first. The solver already flows over changes that the game hasn't written yet. If more than about one cell in 500 gets over 1.2 m ahead, the river waits.
 
