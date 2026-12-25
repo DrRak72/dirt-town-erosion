@@ -139,6 +139,10 @@ int main() {
     CHECK(near(s.spot[18].z, 10.98f) && s.spot[19].z == offMap);
     bed[17].base -= .02f;
     CHECK(near(g.exit(0, 17), .08f));
+    // The search for the river's balance lets water out by the same rule. A 1 m cell averages the roots of its four slopes.
+    const auto level = [&](int z, int x) { return bed[size_t(z) * width + x].height(); };
+    CHECK(near(exitSlope(rows, width, .25f, 1, 0, 17, level), .08f) && near(exitSlope(rows, width, .25f, 4, 0, 4, level), .005f));
+    CHECK(!exitSlope(rows, width, .25f, 4, 0, 5, level) && !exitSlope(rows, width, .25f, 4, 1, 4, level));
     g.inspect(block, 0, s);
     CHECK(s.spot[slot].rate == g.materials.soil[Dirt].rate && near(s.spot[slot + 2].rate / s.spot[slot].rate, .1f));
     water[id] = .2f;

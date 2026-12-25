@@ -159,22 +159,9 @@ struct Ground {
         return n;
     }
 
-    // The slope at which water leaves the map from a flow cell on its edge. The game's water program (water_out.dxil)
-    // lets water out of an edge column only where the column behind it stands higher, as if the ground went on falling
-    // like that beyond the map. The flow grows with the root of that slope, so this averages the roots.
     float exit(int r, int c) const {
         const auto& g = surface.grid;
-        if (r && c && r < frame.rows - 1 && c < frame.cols - 1) return 0;
-        float sum = 0;
-        columns(r, c, [&](int, uint32_t i) {
-            const int z = int(i / g.w), x = int(i % g.w);
-            const auto side = [&](bool here, int behind) {
-                if (here) sum += std::sqrt(std::max(0.f, column[int(i) + behind].height() - column[i].height()) / g.size);
-            };
-            if (g.h > 1) side(z == 0, g.w), side(z == g.h - 1, -g.w);
-            if (g.w > 1) side(x == 0, 1), side(x == g.w - 1, -1);
-        });
-        return std::min(sum * sum / (native ? 1 : 16), .5f);
+        return exitSlope(g.h, g.w, g.size, native ? 1 : 4, r, c, [&](int z, int x) { return column[size_t(z) * g.w + x].height(); });
     }
 
     // Surface heights only.

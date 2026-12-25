@@ -642,7 +642,8 @@ void startup() {
             CHECK(session);
         }
         CHECK(session->fromCopy == cached);
-        CHECK(rebuilds - prior == (cached ? session->checks() : session->blockCount()));
+        // A saved copy holds whole millimeters, so the blocks around the map's edge still come from the game.
+        CHECK(rebuilds - prior == (cached ? session->checks() + 4 * (blocksAcross - 1) : session->blockCount()));
         CHECK(!holding && !writes);
         const auto& heights = *session->live().original;
         if (original.empty()) original = heights;

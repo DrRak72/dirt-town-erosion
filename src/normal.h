@@ -34,17 +34,19 @@ struct NormalFlow {
     std::vector<float> depth, force;  // Row by row, in meters and pascals. Empty if `run` stopped it.
 };
 // Let the recipe's springs run over the original ground `z` until the water settles, for `calm` to `longest` seconds, and
-// then take the strongest force over `watch` seconds. `depth` is the water at the start. `run` calls its first argument,
-// which runs the water for as many seconds as the second one says, or returns false to stop.
+// then take the strongest force over `watch` seconds. `exits` holds the slope at which water leaves each cell (exitSlope),
+// and `depth` is the water at the start. `run` calls its first argument, which runs the water for as many seconds as the
+// second one says, or returns false to stop.
 template <class Run>
-NormalFlow normalFlow(const Frame& f, const Recipe& recipe, const std::vector<float>& z, const std::vector<float>& depth, int calm, int longest, int watch, Run run) {
+NormalFlow normalFlow(const Frame& f, const Recipe& recipe, const std::vector<float>& z, const std::vector<float>& exits,
+                      const std::vector<float>& depth, int calm, int longest, int watch, Run run) {
     World w(f.rows, f.cols);
     const auto each = [&](auto visit) {
         for (int y = 0; y < f.rows; ++y)
             for (int x = 0; x < f.cols; ++x) visit(size_t(y) * f.cols + x, w.at(y, x));
     };
     each([&](size_t k, int i) { w.f[Z][i] = z[k], w.f[H][i] = depth[k]; });
-    plumb(w, f, recipe, z);
+    plumb(w, f, recipe, exits);
     w.prime();
     Params p = defaults();
     p.dx = f.dx;

@@ -79,28 +79,37 @@ inline void closeEdges(World& w, const Frame& f, const Recipe& recipe) {
         if (s.closedEdge > 0) around(f, s.x, s.z, s.closedEdge, close);
 }
 
-// For the search on the original map, which has one height per flow cell: water leaves over a map edge where the ground
-// falls toward it over the last 8 m. `z` is the ground, row by row.
-inline void openEdges(World& w, const Frame& f, const Recipe& recipe, const std::vector<float>& z) {
+// The slope at which water leaves the map from a flow cell of `per` by `per` columns, or 0 away from the map's edge. The
+// game's water program (water_out.dxil) lets water out of an edge column only where the column behind it stands higher, as
+// if the ground went on falling like that beyond the map. The flow grows with the root of that slope, so this averages the
+// roots. The map has `rows` by `cols` columns of `size` meters, and `height` takes a column's row and column.
+template <class Height> float exitSlope(int rows, int cols, float size, int per, int r, int c, Height height) {
+    if (r && c && (r + 1) * per < rows && (c + 1) * per < cols) return 0;
+    float sum = 0;
+    for (int z = r * per; z < std::min(rows, (r + 1) * per); ++z)
+        for (int x = c * per; x < std::min(cols, (c + 1) * per); ++x) {
+            const auto side = [&](bool here, int dz, int dx) {
+                if (here) sum += std::sqrt(std::max(0.f, height(z + dz, x + dx) - height(z, x)) / size);
+            };
+            if (rows > 1) side(z == 0, 1, 0), side(z == rows - 1, -1, 0);
+            if (cols > 1) side(x == 0, 0, 1), side(x == cols - 1, 0, -1);
+        }
+    return std::min(sum * sum / (per * per), .5f);
+}
+
+// For a search on the original map. `exits` holds the slope at which water leaves each cell, row by row.
+inline void openEdges(World& w, const Frame& f, const Recipe& recipe, const std::vector<float>& exits) {
     std::memset(w.f[EDGE], 0, w.size() * 4);
-    const auto at = [&](int y, int x) { return z[size_t(y) * f.cols + x]; };
-    if (recipe.openEdge) {
-        const auto slope = [&](int y, int x, int iy, int ix) {
-            float& e = w.f[EDGE][w.at(y, x)];
-            e = std::max(e, std::clamp((at(iy, ix) - at(y, x)) / (8 * f.dx), 0.f, .5f));
-        };
-        const int iy = std::min(8, f.rows - 1), ix = std::min(8, f.cols - 1);
-        for (int x = 0; x < f.cols; ++x) slope(0, x, iy, x), slope(f.rows - 1, x, f.rows - 1 - iy, x);
-        for (int y = 0; y < f.rows; ++y) slope(y, 0, y, ix), slope(y, f.cols - 1, y, f.cols - 1 - ix);
-    }
+    if (recipe.openEdge)
+        for (int y = 0; y < f.rows; ++y) std::memcpy(w.f[EDGE] + w.at(y, 0), &exits[size_t(y) * f.cols], f.cols * sizeof(float));
     for (const auto& s : recipe.springs)
         if (s.closedEdge > 0)
             around(f, s.x, s.z, s.closedEdge, [&](int y, int x) { w.f[EDGE][w.at(y, x)] = 0; });
 }
 
 // The map's own sources, drains, and level springs.
-inline void plumb(World& w, const Frame& f, const Recipe& recipe, const std::vector<float>& z) {
-    openEdges(w, f, recipe, z);
+inline void plumb(World& w, const Frame& f, const Recipe& recipe, const std::vector<float>& exits) {
+    openEdges(w, f, recipe, exits);
     std::memset(w.f[SRC], 0, w.size() * 4);
     std::fill(w.f[LEVEL], w.f[LEVEL] + w.size(), -1e9f);
     for (const auto& s : recipe.springs) {
@@ -203,14 +212,14 @@ inline std::vector<float> standing(const Frame& f, const Recipe& recipe, const s
 
 // Mark every cell that the map's own water reaches, plus one cell around it. Runs up to an hour of flow, so it takes
 // seconds to minutes. Returns false if `stop` was set. `progress` counts minutes of flow.
-inline bool findRivers(const Frame& f, const Recipe& recipe, const std::vector<float>& z, const std::atomic<bool>& stop,
-                       std::vector<uint8_t>& out, std::atomic<int>* progress = nullptr) {
+inline bool findRivers(const Frame& f, const Recipe& recipe, const std::vector<float>& z, const std::vector<float>& exits,
+                       const std::atomic<bool>& stop, std::vector<uint8_t>& out, std::atomic<int>* progress = nullptr) {
     const size_t n = z.size();
     World w(f.rows, f.cols);
     w.threads = 1;  // Nobody waits for this search.
     for (int y = 0; y < f.rows; ++y)
         for (int x = 0; x < f.cols; ++x) w.f[Z][w.at(y, x)] = z[size_t(y) * f.cols + x];
-    plumb(w, f, recipe, z);
+    plumb(w, f, recipe, exits);
     const auto h = standing(f, recipe, z);
     if (stop) return false;
     std::vector<uint8_t> ever(n, 0);

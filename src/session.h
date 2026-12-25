@@ -565,12 +565,18 @@ class Session {
         }
         return false;
     }
+    // The slope between the map's two outer rows of columns tells how fast water leaves, so those need exact heights.
+    bool outer(int z, int x) const { return z < 2 || x < 2 || z >= height - 2 || x >= width - 2; }
+    bool outer(int block) const {
+        const int z = block / physicalX * 32, x = block % physicalX * 32;
+        return outer(z, x) || outer(z + 31, x + 31);
+    }
     // Whole millimeters, as in the saved copy, so that the map's rivers have the same name on every visit.
     void put(int block, const Cell* cells) {
         for (int i = 0; i < 1024; ++i) {
             const int z = block / physicalX * 32 + i / 32, x = block % physicalX * 32 + i % 32;
             const float h = cells[i].height();
-            if (z < height && x < width) original[size_t(z) * width + x] = std::abs(h) < 1e6f ? float(double(std::llround(double(h) * 1000)) / 1000) : h;
+            if (z < height && x < width) original[size_t(z) * width + x] = std::abs(h) < 1e6f && !outer(z, x) ? float(double(std::llround(double(h) * 1000)) / 1000) : h;
         }
     }
     // Build the cache probes concurrently. Hash the raw heights in the old
@@ -600,9 +606,8 @@ class Session {
             throw 3;
         }
         if (stop) return;
-        if (!fromCopy)
-            for (int b; !stop && (b = nextBlock++) < last;)
-                if (!sampledBlock[b] && make(b, cells.data())) put(b, cells.data()), ++rebuilt;
+        for (int b; !stop && (b = nextBlock++) < last;)
+            if ((fromCopy ? outer(b) : !sampledBlock[b]) && make(b, cells.data())) put(b, cells.data()), ++rebuilt;
         if (--buildersLeft || stop) return;
         if (!fromCopy) saveGround();
         // Allocate the full depth surveys off the game thread before publishing the map.
@@ -717,6 +722,16 @@ class Session {
             }
         return z;
     }
+    // The slope at which water leaves each cell of the original map.
+    std::vector<float> originalExits(const Frame& grid) const {
+        const float size = ground.surface.grid.size;
+        const int per = int(std::lround(grid.dx / size));
+        std::vector<float> out(size_t(grid.rows) * grid.cols);
+        for (int r = 0; r < grid.rows; ++r)
+            for (int c = 0; c < grid.cols; ++c)
+                out[size_t(r) * grid.cols + c] = exitSlope(height, width, size, per, r, c, [&](int z, int x) { return original[size_t(z) * width + x]; });
+        return out;
+    }
     // Names the original ground and its water on one grid.
     uint64_t mapKey(const Frame& grid, const std::vector<float>& z) const {
         uint64_t key = 14695981039346656037ull;
@@ -738,7 +753,7 @@ class Session {
         const auto z = originalCells(grid);
         const uint64_t key = mapKey(grid, z);
         struct Header {
-            char tag[8]{'R', 'I', 'V', 'E', 'R', 'S', '0', '3'};
+            char tag[8]{'R', 'I', 'V', 'E', 'R', 'S', '0', '4'};
             uint64_t key{};
             int rows{}, cols{};
         } head;
@@ -758,7 +773,7 @@ class Session {
                 return;
             }
         }
-        if (!findRivers(grid, recipe, z, stop, mask, &riverMinutes)) return;
+        if (!findRivers(grid, recipe, z, originalExits(grid), stop, mask, &riverMinutes)) return;
         rivers = std::move(mask);
         riversDone = true;
         std::vector<uint8_t> bytes(reinterpret_cast<const uint8_t*>(&head), reinterpret_cast<const uint8_t*>(&head + 1));
@@ -1084,7 +1099,7 @@ class Session {
     }
     // How much force each cell of the map's own riverbed holds against. See normal.h.
     struct NormalHeader {
-        char tag[8]{'N', 'O', 'R', 'M', 'A', 'L', '0', '1'};
+        char tag[8]{'N', 'O', 'R', 'M', 'A', 'L', '0', '2'};
         uint64_t key{}, cells{};
     };
     struct Force {
@@ -1117,7 +1132,7 @@ class Session {
             if (ground.native) {  // Water takes minutes to settle at 25 cm. So let it settle at 1 m, and then only find its currents.
                 const Frame grid{(height + 3) / 4, (width + 3) / 4, frame.dx * 4, frame.x0, frame.z0};
                 const auto meters = originalCells(grid);
-                flow = normalFlow(grid, recipe, meters, standing(grid, recipe, meters), 900, 3600, 600, run);
+                flow = normalFlow(grid, recipe, meters, originalExits(grid), standing(grid, recipe, meters), 900, 3600, 600, run);
                 if (flow.depth.empty()) return;
                 std::vector<float> filled(z.size()), pull(z.size());
                 for (int y = 0; y < frame.rows; ++y)
@@ -1126,10 +1141,10 @@ class Session {
                         if (flow.depth[c] > .02f) filled[k] = std::max(0.f, meters[c] + flow.depth[c] - z[k]);
                         pull[k] = flow.force[c];
                     }
-                flow = normalFlow(frame, recipe, z, filled, 120, 120, 120, run);
+                flow = normalFlow(frame, recipe, z, originalExits(frame), filled, 120, 120, 120, run);
                 for (size_t k = 0; k < flow.force.size(); ++k) flow.force[k] = std::max(flow.force[k], pull[k]);
             } else {
-                flow = normalFlow(frame, recipe, z, standing(frame, recipe, z), 900, 3600, 600, run);
+                flow = normalFlow(frame, recipe, z, originalExits(frame), standing(frame, recipe, z), 900, 3600, 600, run);
             }
             if (flow.force.empty()) return;
             forces.clear();
