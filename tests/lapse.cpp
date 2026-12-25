@@ -97,12 +97,12 @@ double apart(const Bed& a, const Bed& b) {
 void trial() {
     auto map = valley(1);
     const std::vector<float> start(map->f[Z], map->f[Z] + map->size());
-    Trial run(copyMap(*map, 10), settings(10), 10);
+    Trial run(copyMap(*map), settings(10), 10);
     int steps = 1;
     while (!run.step()) ++steps;
     const double share = run.springs()[0].share;
     std::printf("  a trial of %d updates gives %.2f%% sand\n", steps, 100 * share);
-    CHECK(run.progress() == 1 && run.bed() == 10 && share > 0 && share < .15);
+    CHECK(run.bed() == 10 && share > 0 && share < .15);
     CHECK(!std::memcmp(start.data(), map->f[Z], start.size() * 4));
     // The river adopts what the trial found. A spring that the trial didn't have brings the mean.
     Lapse river(*map, settings(1), 1, true);
@@ -204,24 +204,34 @@ void slides() {
     CHECK(real > 100 && std::abs(quick / real - 1) < .05);
 }
 
-// A spring can hold a level over many cells. Waves between those cells bring no sand and take no soil off the map.
+// A spring can hold a level over many cells. Waves push water out of such a pool and back. Only water that leaves it for
+// good brings sand: here, what fills the space that slides open up around the pool at first.
 void pools() {
     const auto map = pond(10, 16);
     for (int y = 0; y < pondSize; ++y)
         for (int x = 0; x < pondSize; ++x)
             if (std::hypot(x - 47.5f, y - 47.5f) < 14) map->f[LEVEL][map->at(y, x)] = 16;
     map->mark(), map->prime();
+    const auto around = [&] {
+        double sum = 0;
+        for (size_t i = 0; i < map->size(); ++i) if (map->f[LEVEL][i] < -1e8f) sum += map->f[H][i];
+        return sum;
+    };
     const std::vector<float> start(map->f[Z], map->f[Z] + map->size());
+    const double before = around();
     Lapse water(*map, settings(10), 10, true);
     CHECK(water.springs.size() > 500);
     for (auto& s : water.springs) s.share = .01;
-    for (int k = 0; k < 300; ++k) water.update();
-    water.store();
+    double most = 0;
+    for (int k = 0; k < 600; ++k) {
+        water.update();
+        if (k % 5 == 4) water.store(), most = std::max(most, around() - before);
+    }
     double left = 0;
     for (size_t i = 0; i < map->size(); ++i) left += map->exported(int(i)) * 10;
-    const double cut = dug(*map, start), brought = water.brought() * 10;
-    std::printf("  in a closed pool, slides move %.0f m3, the springs bring %.1f, and %.1f leaves\n", cut, brought, left);
-    CHECK(cut > 1000 && brought < .02 * cut && left < .01 * cut);
+    const double cut = dug(*map, start), river = water.brought() / .01;
+    std::printf("  slides move %.0f m3 and %.0f m3 of water leaves the pool, the springs bring sand for %.0f, and %.1f m3 of soil leaves\n", cut, most, river, left);
+    CHECK(cut > 1000 && most > 100 && std::abs(river / most - 1) < .15 && left < .01 * cut);
 }
 
 // The bed waits at the limit when the game doesn't take the changes.

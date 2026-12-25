@@ -110,7 +110,9 @@ Springs that put out clean water forever cut every river down to gravel. A real 
 
 ### In a time lapse
 
-Each spring brings as much sand as its own river holds. On a map that nobody has changed, the mod measures that while the river runs through its first two days, and then keeps the average. On a map with changes, at another bed speed, or after you switch a spring on or off, it measures on a copy of the original map while your river keeps going. It saves the result in `mod_configs\rak_erosion`, one small file for each map and bed speed, so it measures only once.
+Each spring brings as much sand as its own river holds. On a map that nobody has changed, the mod measures that while the river runs through its first two days, and then keeps the average. For another bed speed, on a map with changes, or after you switch a spring on or off, it measures on a copy of the map while your river keeps going. The copy goes through the river's first hours in slow steps too, because a small stream that starts fast digs another course and holds more sand. The mod saves the result in `mod_configs\rak_erosion`, one small file for each map and bed speed, so it measures only once.
+
+Some springs hold a pool at a fixed level. Those bring sand only with the water that leaves the pool, not with the waves inside it.
 
 The amounts come from the map itself, so this works on any map. A river still wears its bed down and builds bars. The springs replace part of what it loses, not all of it.
 

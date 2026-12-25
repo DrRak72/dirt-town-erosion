@@ -59,6 +59,7 @@ FLOW float drains(const View& v, int i) {
     return k < 0 ? 1 : v.t.flows[k].lost;
 }
 #define DRAINS(i) drains(v, i)
+#define GIVES(i, depth) v(GIVEN, i) += depth
 #include "flow.inl"
 #define CELLS(name) FLOW void name(const View& v, int i)
 #define EACH const int i = 64 + int(blockIdx.x * blockDim.x + threadIdx.x); if (i >= v.p.end) return
@@ -202,6 +203,7 @@ template <int only> __global__ void waterPasses(View view, Span s) {
         run([&](int i) {
             layerFaces(v, i);
             start(v, i);
+            if (v(LEVEL, i) > -1e8f) v(GIVEN, i) = 0;
             note(v.t.flags, i, v(H, i) >= .002f);
             note(v.t.marks, i, v(SRC, i) != 0 || v(LEVEL, i) > -1e8f || v(LIFT, i) != 0 || v(EDGE, i) > 0);
         }, [&] { restart(v); });
@@ -242,11 +244,12 @@ template <int only> __global__ void waterPasses(View view, Span s) {
 }
 // A round of slides is as much as falls in real time during an update, so `slides` is how many times faster the bed is.
 // In a launch for one pass, it's the number of the round instead.
-constexpr int slideStart = 7, slideEnd = 11, bedCount = 13;
+constexpr int slideStart = 8, slideEnd = 12, bedCount = 14;
 template <int only> __global__ void bedPasses(View view, int slides) {
     Crew<only> run(view);
     const View& v = run.v;
     run([&](int i) { poolCells(v, i); });
+    run([&](int i) { sumPool(v, i); });
     run([&](int i) { upstreamCells(v, i); });
     run([&](int i) { mixFaces(v, i), nextPool(v, i); });
     run([&](int i) { mixCells(v, i), planDrains(v, i), soak(v, i); });

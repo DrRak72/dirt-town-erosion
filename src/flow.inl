@@ -1,6 +1,7 @@
 // Both device compilers use these passes. Keep the order of operations and explicit fused products.
 #ifndef DRAINS
 #define DRAINS(i) 1.f  // How much of the soil in the water that a cell removes to hold its level leaves the map.
+#define GIVES(i, depth)  // Takes the water that flowed out of such a cell.
 #endif
 FLOW Neighbors neighbors(VIEW int i) {
     const Neighbors b = TILES[i >> 6];
@@ -283,6 +284,7 @@ KERNEL(update) {
         float lose = 0;
         if (e > 0 && full > .002f) lose = fminf(divide(full * outletRoot(full * full) * sqrtf(divide(e, PARAM.n2)) * PARAM.dt, PARAM.dx), .25f * h);
         if (lv > -1e8f) {
+            GIVES(i, -PARAM.vdt * dv);
             const float want = fmaxf(0.f, lv - v(Z, i));
             if (want < h)
                 lose = fmaxf(lose, h - want);

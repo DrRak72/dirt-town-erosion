@@ -27,6 +27,7 @@ enum Plane { H, Q, R, S, M, EXPORT_MASS, REM, Z, LIFT, SPEED, MIX, MIXS, SRC, LE
              SID,      // Number of the spring in this cell, or -1.
              OWNER,    // Number of the spring that this water comes from, or -1.
              DIST,     // Distance to that spring along the water, in cells.
+             GIVEN,    // Water that flowed out of a cell that holds a level, in this update, as a depth.
              UX, UZ, T0, T1, T2, T3, T4, T5, T6, T7, planes };
 constexpr float blank(int plane) {  // The value where there is no tile: a dry wall.
     return plane == Z || plane == GROUND || plane == BED ? 1e6f : plane == LEVEL ? -1e9f : plane == SID || plane == OWNER ? -1.f : plane == DIST ? 1e9f : 0.f;
@@ -43,9 +44,13 @@ struct Pars {
 struct Pace { float deep; unsigned moving, over1, over2, broken; };  // What the next update needs to choose its time step.
 struct Span { int from, to, steps; bool survey; };                   // Some of the small steps of an update.
 struct Course { float flow, sand; };
-// The water that leaves all cells of a pool together, the water that leaves the ones with an outflow, and the share of
-// the water taken from the others that is lost to the river.
-struct Pool { float net, out, lost; };
+// Neighboring springs that hold a level. All volumes are depths summed over cells.
+struct Pool {
+    float net, out, cells;  // Water that left all of its cells together in this update, and that left the ones with an outflow.
+    float river;            // Water that left since the last time that some of it brought sand.
+    float gives;            // Water that brings sand in this update.
+    float lost;             // Share of the water removed from its cells that takes soil off the map.
+};
 struct Device {
     static constexpr int maxSprings = 4096, maxBatch = 256;
     static inline size_t reserve = size_t(1536) << 20;  // Bytes of video memory to leave for the renderer.
@@ -468,25 +473,44 @@ constexpr double settling = 900;  // Seconds of water that let the currents deve
 constexpr double sampleFrom = Split::days * 3. / 8;
 
 // Measure the sand that each spring brings, on a copy of the map. The springs bring what their river's own water holds.
+// The copy goes through the first hours as slowly as an untouched river does. When a small stream starts with a fast bed,
+// it digs another course, and holds more than twice the sand from then on.
 class Trial {
     std::unique_ptr<World> map;
     Lapse river;
-    int done = 0, calm, from, length;
+    float fast;
+    double days;  // River days since the map was untouched.
+    int calm;
+    bool sampling = false;
+
+    float pace() const { return days < sampleFrom ? std::min(fast, Split::of(fast * Split::usual).early(days)) : fast; }
+    void change(float bed) {
+        river.store();
+        const float ratio = bed / river.bed();
+        for (size_t i = 0; i < map->size(); ++i) map->f[K][i] *= ratio;
+        river.bed(bed), river.load();
+    }
 
   public:
-    Trial(std::unique_ptr<World> world, const Params& p, float bed) : map(std::move(world)), river(*map, p, bed, true) {
-        const double beat = river.beat(), days = 86400 / (beat * bed);
-        calm = int(settling / beat), from = calm + int(sampleFrom * days), length = calm + int(Split::days * days);
+    // `world` holds the map as it was after `age` days of erosion, with soil that erodes at real speed. The measurement goes
+    // on from what the springs brought then.
+    Trial(std::unique_ptr<World> world, const Params& p, float bed, double age = 0, const std::vector<Inlet>& then = {})
+        : map(std::move(world)), river(*map, p, 1, true), fast(bed), days(age), calm(int(settling / river.beat())) {
         river.measuring = true;
+        if (!then.empty()) river.adopt(then);
     }
-    float bed() const { return river.bed(); }
-    double progress() const { return double(done) / length; }
+    float bed() const { return fast; }
     const std::vector<Inlet>& springs() const { return river.springs; }
     // Run one update. Returns true once the measurement is ready.
     bool step() {
-        if (done == from) river.startMeasuring();
-        river.update(done >= calm);
-        if (++done < length) return false;
+        if (calm) {
+            river.update(false), --calm;
+            return false;
+        }
+        if (pace() != river.bed()) change(pace());
+        if (!sampling && days >= sampleFrom) sampling = true, river.startMeasuring();
+        river.update(), days += river.beat() * river.bed() / 86400;
+        if (days < Split::days) return false;
         river.hold();
         return true;
     }

@@ -1031,6 +1031,9 @@ class Session {
 
         // An untouched map can measure its springs as it goes. On a worn one, measure on the map as it was.
         const auto before = copyMap(w);
+        std::unique_ptr<World> young;  // The river on an untouched map when it began to measure, with soil that erodes at real speed.
+        std::vector<Inlet> then;       // What the springs brought at that time.
+        double age = 0;                // River days until then.
         const bool worn = restore(*before) > .1;
         bool follows = !worn;  // The river started on the original map with these springs, so its own sand counts.
         Split split = Split::of(speed);
@@ -1145,7 +1148,7 @@ class Session {
                 plumbed = v, connect(w), river.connect();
                 // Other springs bring other sand. Until a new measurement is ready, each one keeps its share.
                 for (int k : {SRC, LEVEL}) std::memcpy(before->f[k], w.f[k], w.size() * 4);
-                trial.reset(), supplies.clear();
+                trial.reset(), young.reset(), then.clear(), supplies.clear();
                 follows = false, learned = 0, sampling = false;
                 if (!known(bed).springs.empty()) supply();
             }
@@ -1172,13 +1175,14 @@ class Session {
                 follows &= early && !sampling;
                 if (!follows) supply();
             }
-            // Measure beside the river for the next speed of the bed. A worn river also needs the original map's sand.
+            // Measure beside the river for the next speed of the bed. A worn river also needs the original map's sand. An
+            // untouched one goes through its first hours only once, and the measurement goes on from there.
             const float need = want != bed ? want : early || known(bed).ready ? split.bed() : bed;
-            if (recycle && !known(need).ready && !(follows && need == split.early(sampleFrom))) {
+            if (recycle && !known(need).ready && !(follows && (need == split.early(sampleFrom) || learned < sampleFrom))) {
                 if (!trial || trial->bed() != need) {
                     trial.reset();
                     measure(need, [&] {
-                        trial = std::make_unique<Trial>(copyMap(*before, need), parameters(need), need);
+                        trial = std::make_unique<Trial>(copyMap(young ? *young : *before), parameters(need), need, young ? age : 0, then);
                         return false;
                     });
                 }
@@ -1199,7 +1203,10 @@ class Session {
                     // The river waits when the game's ground falls behind, so that it keeps its course.
                     if (k % 16 == 0 && !solverOnly && (waited = river.waiting() > 8 + river.tiles() / 8)) break;
                     if (spent.ms() > (trial ? 125 : 225)) break;
-                    if (river.measuring && (follows || known(bed).ready) && !sampling && learned >= sampleFrom) sampling = true, river.startMeasuring();
+                    if (river.measuring && (follows || known(bed).ready) && !sampling && learned >= sampleFrom) {
+                        sampling = true, river.startMeasuring();
+                        if (follows) river.store(), young = copyMap(w, 1 / bed), then = river.springs, age = learned;
+                    }
                     paced([&] { river.update(); });
                     owed -= river.beat(), days += day, learned += day;
                 }
