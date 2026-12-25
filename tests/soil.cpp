@@ -87,6 +87,11 @@ int main() {
         CHECK(read(pit).sandy == 0 && near(read(pit).room, .125f));
         CHECK(near(cut(pit, m, 95, .0625f, 102), .0625f));
         CHECK(read(pit).sandy == 0 && near(read(pit).room, .0625f));
+        // Valley: water cuts through the topsoil into loose native dirt, which still holds its sand.
+        Cell valley = column({{Dirt, 1.5f}, {Topsoil, .5f}});
+        valley.packing = uint16_t(.6f * 65535);
+        CHECK(near(cut(valley, m, 95, .75f, 102), .75f));
+        CHECK(near(read(valley).sandy, .25f) && near(read(valley).room, 1.25f));
         // A saturated column must refuse a muddy load it would have to
         // turn into sand. The caller can find another place to put it.
         Cell full = column({{Ore, 1}, {Rock, 1}, {Clay, .2}, {Sand, .5}});

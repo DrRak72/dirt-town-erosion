@@ -906,7 +906,7 @@ class Session {
     // The sand that each spring brings depends on the map and on the speed of the bed. Measure it once for each, and keep
     // it in a small file.
     struct SupplyHeader {
-        char tag[8]{'S', 'U', 'P', 'P', 'L', 'Y', '0', '2'};
+        char tag[8]{'S', 'U', 'P', 'P', 'L', 'Y', '0', '3'};
         uint64_t key{};
         int springs{};
         float bed{};

@@ -148,7 +148,7 @@ The solver remembers the mixture while it runs. When you restart erosion or load
 
 This works from the terrain that the game saved or the host sent. It needs no save ID or separate sediment file. It can't recover the original mixture of soil that older versions already converted to sand.
 
-The game doesn't record who placed a layer. Player fill can look like river sediment. In an excavation, the mod treats the exposed seam of bare, unpacked dirt or sand as sorted material. It uses the ordinary soil mixture at the original grade, where the terrain cache rounds heights to the nearest millimeter. A merged layer can hide the exact boundary between a deposit and native soil.
+The game doesn't record who placed a layer. Player fill can look like river sediment. In an excavation, the mod treats the exposed seam of bare, unpacked sand as sorted material, and dirt too if the seam is at most 50 cm thick. A thicker seam of dirt counts as native soil, because many maps have deep dirt under their topsoil. It uses the ordinary soil mixture at the original grade, where the terrain cache rounds heights to the nearest millimeter. A merged layer can hide the exact boundary between a deposit and native soil.
 
 For roads, packing to 90% slows erosion to a tenth of the normal rate. The exception is the map's original riverbeds, where packed ground wears at full speed. A causeway more than 10 cm above the original bed still gets the benefit of packing. For a ford at bed level, use gravel.
 
@@ -260,7 +260,17 @@ The time lapse keeps the water, the soil in it, and the bed on the card, in `src
 - Mud settles only where the force on the bed is under 0.1 pascals.
 - Up to speed 250, the bed changes at its real rate for each second of water. Above that, each update counts 2, 5, or 10 times, which is the morphological factor in [Delft3D-FLOW](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf). Factors over 10 change the river's course, so the mod doesn't use them.
 
-I tuned it against a run of Valley in real time for 20 river days. At speed 5,000, the map lost 4% more soil than in real time over the first two days, and the same amount from day 2 to day 4. On Stonefall, the difference stayed within 1% for four days, without any more tuning. At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. I haven't compared any other map with a real-time run yet.
+At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. I tuned the higher speeds against a run of Valley in real time, and then compared the other maps without more tuning. These runs use the solver alone, on ground with a single soil. The following table shows the soil that each map lost at speed 5,000, compared with real time:
+
+| Map | River days 0 to 2 | After that |
+| --- | --- | --- |
+| Valley | 5% more | 2% more on days 2 to 4, 6% more on days 4 to 40 |
+| Quackistan | 1% less | 3% less on days 2 to 3 |
+| Sawtooth | 2% less | 4% less on days 2 to 4 |
+| Stonefall | 1% less | 1% less on days 2 to 4 |
+| Minetown | 4% less | 18% less on days 2 to 4 |
+
+These are averages over the days. The last stretch of Valley's river fills up and digs itself out again, and the two runs do that at different times. On single days after day 8, the fast run had lost from 30% less to 75% more.
 
 The mod gives the card the game's ground four times a second and writes the changes back, the largest first. The solver already flows over changes that the game hasn't written yet. If more than about one cell in 500 gets over 1.2 m ahead, the river waits.
 

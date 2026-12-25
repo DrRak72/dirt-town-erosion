@@ -192,6 +192,7 @@ struct Look {
 // Read only the exposed cap, down to the original surface or a different
 // material. The map cache rounds original heights to the nearest millimeter.
 struct Deposit {
+    static constexpr float mud = .5f;  // Settled mud in a cut is rarely thicker than this.
     float depth{}, sand{};
     float layer[4]{};  // Thickness from each exposed stratum. A buried seam stays untouched.
 };
@@ -206,6 +207,8 @@ inline Deposit deposit(const Cell& c, const Strata& s, const Materials& m, float
         // seam could be the native bed, even when it's also dirt or sand.
         if (raised >= -thin || c.packing == 65535 || c.data || ((c.material[0] | c.material[1]) & 0xe0)) return d;
         raised = s.t[s.n - 1];
+        // Many maps have deep dirt under their topsoil. Once a river cuts down to it, that's native soil and not mud.
+        if (s.id[s.n - 1] == m.fine && raised > Deposit::mud) return d;
     }
     for (int k = s.n - 1; k >= 0 && raised > 0; --k) {
         if (s.id[k] != m.fine && s.id[k] != m.sand) break;
