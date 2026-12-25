@@ -233,8 +233,10 @@ template <int only> __global__ void waterPasses(View view, Span s) {
         if (s.survey) note(v.t.wet, i, needed(v, i));
     });
 }
-constexpr int bedCount = 11;
-template <int only> __global__ void bedPasses(View view) {
+// A round of slides is as much as falls in real time during an update, so `slides` is how many times faster the bed is.
+// In a launch for one pass, it's the number of the round instead.
+constexpr int slideStart = 6, slideEnd = 10, bedCount = 12;
+template <int only> __global__ void bedPasses(View view, int slides) {
     Crew<only> run(view);
     const View& v = run.v;
     run([&](int i) { upstreamCells(v, i, v.t.shares, v.t.brought); });
@@ -243,13 +245,13 @@ template <int only> __global__ void bedPasses(View view) {
     run([&](int i) { planBanks(v, i); });
     run([&](int i) { planShares(v, i); });
     run([&](int i) { planCells(v, i); });
-    run([&](int i) { slideOffers(v, i); });
-    run([&](int i) { slideRoom(v, i); });
-    run([&](int i) { slideOut(v, i); });
-    run([&](int i) {
-        slideMoves(v, i), applyCells(v, i);
-        note(v.t.marks, i, overdue(v, i));
-    });
+    for (int turn = 0; turn < (run.together ? slides : 1); ++turn) {
+        run([&](int i) { slideOffers(v, i, run.together ? !turn : !slides); });
+        run([&](int i) { slideRoom(v, i); });
+        run([&](int i) { slideOut(v, i); });
+        run([&](int i) { slideMoves(v, i); });
+    }
+    run([&](int i) { applyCells(v, i), note(v.t.marks, i, overdue(v, i)); });
     run([&](int i) {
         if (reinterpret_cast<const Set*>(v.t.marks)[i >> 6]) commitCells(v, i);
         derived(v, i);
@@ -440,8 +442,13 @@ bool Device::water(Span s) {
 }
 bool Device::bed() {
     VIEWS;
-    if (together()) CHECK(launch(bedPasses<-1>, teams, WORK, v));
-    else APART(bedPasses, 0, bedCount, v);
+    const int slides = std::max(1, int(pars.fast + .5f));
+    if (together()) CHECK(launch(bedPasses<-1>, teams, WORK, v, slides));
+    else {
+        APART(bedPasses, 0, slideStart, v, 0);
+        for (int turn = 0; turn < slides; ++turn) APART(bedPasses, slideStart, slideEnd - slideStart, v, turn);
+        APART(bedPasses, slideEnd, bedCount - slideEnd, v, 0);
+    }
     return true;
 }
 bool Device::finish() {

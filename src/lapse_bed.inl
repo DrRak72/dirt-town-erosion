@@ -214,8 +214,9 @@ CELLS(soak) {
     const float s = v(SOAK, i);
     v(SOAK, i) = s + (wet - s) * (wet > s ? -expm1f(-v.q.tick / 10.f) : -expm1f(-v.q.tick / 90.f));
 }
-// T0 to T3 hold what slides left, right, up, and down. T4 holds how far, in two bits each.
-CELLS(slideOffers) {
+// T0 to T3 hold what slides left, right, up, and down. T4 holds how far, in two bits each. Loose sand rolls only in the
+// first round, because sandCreep() covers the whole update.
+FLOW void slideOffers(const View& v, int i, bool first) {
     for (int k = 0; k < 5; ++k) v(T0 + k, i) = 0;
     if (!mobile(v, i)) return;
     const float here = height(v, i), own = v(FULL, i);
@@ -243,7 +244,7 @@ CELLS(slideOffers) {
         if (h <= .002f || !(low < here) || !canFill(v, j)) continue;
         const float drop = here - low, stress = fmaxf(v(TE, i), v(TE, j));
         const bool rolls = loose && reach == 1 && (own > .002f || exposed >= 3 || saturation > .35f);
-        float move = rolls ? drop * sand * sandCreep(v, stress) : 0;
+        float move = rolls && first ? drop * sand * sandCreep(v, stress) : 0;
         const float sat = reach == 1 ? saturation : v(SOAK, way[reach - 1]);
         if (exposed >= 3 || loose || own > .002f || sat > .35f) {
             const float resistance = strength + rubbing * v.q.dx * reach + fminf(h, drop) * .15f * confinement;
