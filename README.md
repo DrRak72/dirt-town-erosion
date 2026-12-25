@@ -293,7 +293,9 @@ The time lapse keeps the water, the soil in it, and the bed on the card, in `src
 - The soil that a current holds follows [Engelund and Hansen (1967)](https://resolver.tudelft.nl/uuid:81101b08-04b5-4082-9121-861949c336c9). More than that settles, and less picks up loose soil.
 - Up to speed 250, or about 4 at 25 cm, the bed changes at its real rate for each second of water. Above that, each update counts 2, 5, or 10 times, which is the morphological factor in [Delft3D-FLOW](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf). Factors over 10 change the river's course, so the mod doesn't use them.
 
-At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. I tuned the higher speeds against a run of Valley in real time, and then compared the other maps without more tuning. These runs use the solver alone, on ground with a single soil, and the soil that leaves the map doesn't come back. They also come from before the original ground got tougher, so every river in them digs more than it does in this version. The following table shows the soil that each map lost at speed 5,000, compared with real time:
+At speeds up to 250, the physics is the same as in real time, apart from the soil that the springs bring. I ran Valley's river for 26 days in real time and at speed 5,000. On days 2 to 26, the amount cut differs by about 1% at most, and the changes to the ground correlate at 0.99. This run uses the solver alone, with every rule in this version.
+
+The other maps have older runs, from before the original ground got tougher. The rivers in them dig more than in this version, the ground has a single soil, and the soil that leaves the map doesn't come back. The following table shows the soil that each map lost at speed 5,000, compared with real time:
 
 | Map | River days 0 to 2 | After that |
 | --- | --- | --- |
