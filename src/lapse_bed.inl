@@ -204,7 +204,7 @@ CELLS(planCells) {
 // ---- Slides
 FLOW float height(const View& v, int i) { return v(BED, i) + v(DZ, i); }
 FLOW bool mobile(const View& v, int i) {
-    return v(GROUND, i) < 1e5f && v(KD, i) > 0 && v(GRAVEL, i) == 0 && canCut(v, i);
+    return v(GROUND, i) < 1e5f && v(KD, i) > 0 && v(GRAVEL, i) == 0 && canCut(v, i) && v(ACC, i) + v(DZ, i) > -v.q.ahead;
 }
 // How wet the ground is, from 0 to 1.
 CELLS(soak) {
@@ -241,7 +241,7 @@ FLOW void slideOffers(const View& v, int i, bool first) {
         }
         const int j = way[reach];
         const float h = v(FULL, j), low = height(v, j);
-        if (h <= .002f || !(low < here) || !canFill(v, j)) continue;
+        if (h <= .002f || !(low < here) || !canFill(v, j) || !(v(ACC, j) + v(DZ, j) < v.q.ahead)) continue;
         const float drop = here - low, stress = fmaxf(v(TE, i), v(TE, j));
         const bool rolls = loose && reach == 1 && (own > .002f || exposed >= 3 || saturation > .35f);
         float move = rolls && first ? drop * sand * sandCreep(v, stress) : 0;

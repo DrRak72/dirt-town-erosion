@@ -40,19 +40,21 @@ struct Pars {
     float rush;   // Fastest water to allow for in the time step, in cells for each step.
     int rows, cols, bc;
     bool commit;  // Without a game: write the changes to the ground at once.
+    int pools;    // How many of the springs are pools. They come first.
 };
 struct Pace { float deep; unsigned moving, over1, over2, broken; };  // What the next update needs to choose its time step.
 struct Span { int from, to, steps; bool survey; };                   // Some of the small steps of an update.
 struct Course { float flow, sand; };
-// Neighboring springs that hold a level. All volumes are depths summed over cells.
+// Neighboring cells that a spring holds at a level. All volumes are depths summed over cells.
 struct Pool {
     float net, out, cells;  // Water that left all of its cells together in this update, and that left the ones with an outflow.
     float river;            // Water that left since the last time that some of it brought sand.
-    float gives;            // Water that brings sand in this update.
+    float gives;            // Share of the water leaving its cells that brings sand.
     float lost;             // Share of the water removed from its cells that takes soil off the map.
 };
 struct Device {
     static constexpr int maxSprings = 4096, maxBatch = 256;
+    static inline bool apart = false;  // Run the passes one by one, as on a card that can't combine them.
     static inline size_t reserve = size_t(1536) << 20;  // Bytes of video memory to leave for the renderer.
     float* device{};
     float *pin{}, *packed{};     // Room for one whole plane on the host and on the card.
@@ -70,8 +72,7 @@ struct Device {
         Course* courses;         // By river.
         int *roots, *rows;       // By spring: the first spring of its river, and the number of its river.
         float* shares;           // By spring: the sand that its water brings.
-        int* pools;              // By spring that holds a level: the first spring of its pool. Otherwise -1.
-        Pool* flows;             // By pool.
+        Pool* pools;             // By spring that is a pool.
         double* brought;         // The sand that the springs brought, as a depth summed over cells.
         int* slots;
         float* batch;
@@ -102,7 +103,7 @@ struct Device {
     bool join(int springs);                 // Fill host.roots.
     bool course(int rivers, int springs);   // Fill host.courses.
     bool sendShares(int springs);
-    bool sendPools(int springs);
+    bool clearPools();
     bool takeBrought();                     // Read host.brought and start over.
 };
 }  // namespace erosion::lapse
@@ -133,8 +134,8 @@ struct Split {
 };
 
 struct Inlet {
-    int cell;
-    double rate;         // Meters of depth a second, or 1 for a spring that holds a level.
+    int cell;            // For a pool, its first cell.
+    double rate;         // Meters of depth a second, or the number of cells in a pool.
     double share{};      // Sand by volume in its water.
 };
 
@@ -164,8 +165,8 @@ class Lapse {
     int corner(int b) const { return w.at(b / w.bc * 8, b % w.bc * 8); }
     void send(const float* from, int plane) {
         for (int t = 1; t < d.end; ++t)
-            if (d.host.where[t] >= 0)
-                for (int r = 0, i = corner(d.host.where[t]); r < 8; ++r) std::memcpy(d.pin + t * 64 + r * 8, from + i + r * w.stride, 32);
+            if (d.host.where[t] < 0) std::fill_n(d.pin + t * 64, 64, lapse::blank(plane));
+            else for (int r = 0, i = corner(d.host.where[t]); r < 8; ++r) std::memcpy(d.pin + t * 64 + r * 8, from + i + r * w.stride, 32);
         must(d.send(plane));
     }
     void fetch(float* to, int plane) {
@@ -324,23 +325,6 @@ class Lapse {
         }
     }
 
-    // Neighboring springs that hold a level are one pool.
-    void findPools() {
-        std::fill_n(d.host.pools, springs.size(), -1);
-        std::vector<int> open;
-        const auto visit = [&](int cell, int pool) {
-            const int k = int(springOf[cell]);
-            if (k >= 0 && d.host.pools[k] < 0 && !(w.f[SRC][cell] > 0)) d.host.pools[k] = pool, open.push_back(cell);
-        };
-        for (int k = 0; k < int(springs.size()); ++k)
-            for (visit(springs[k].cell, k); !open.empty();) {
-                const int i = open.back(), pool = d.host.pools[int(springOf[i])];
-                open.pop_back();
-                for (int j : {i - 1, i + 1, i - w.stride, i + w.stride}) visit(j, pool);
-            }
-        must(d.sendPools(int(springs.size())));
-    }
-
   public:
     static constexpr double smoothing = 600;  // Seconds of water over which the measured share changes.
     std::vector<Inlet> springs;
@@ -349,7 +333,7 @@ class Lapse {
 
     // The world holds the water in H and the ground in Z. `commit` is for a world without a game.
     Lapse(World& world, const Params& p, float bed, bool commit) : w(world) {
-        d.pars = {p.n2, p.ws, 0, p.tcdep, p.armor, p.coarse, p.side, p.dx, p.dtmax, p.cap, 0, bed, 2, .5f, .35f, w.rows, w.cols, w.bc, commit};
+        d.pars = {p.n2, p.ws, 0, p.tcdep, p.armor, p.coarse, p.side, p.dx, p.dtmax, p.cap, 0, bed, 2, commit ? 1e9f : .5f, .35f, w.rows, w.cols, w.bc, commit, 0};
         d.pars.kdep = defaults(bed).kdep;
         d.slice.dx = p.dx, d.slice.band = p.band, d.slice.n2 = p.n2, d.slice.nudge = false, d.slice.hasLoad = true;
         try {
@@ -371,19 +355,27 @@ class Lapse {
     void connect() {
         std::vector<Inlet> now;
         springOf.assign(w.size(), -1);
-        for (int y = 0; y < w.rows; ++y)
-            for (int x = 0; x < w.cols; ++x) {
-                const int i = w.at(y, x);
-                const float level = w.f[LEVEL][i];
-                // A level under the ground is a drain.
-                if (w.f[SRC][i] > 0) now.push_back({i, w.f[SRC][i]});
-                else if (level > -1e8f && level > w.f[erosion::Z][i]) now.push_back({i, 1});
+        const auto cells = [&](auto visit) { for (int y = 0; y < w.rows; ++y) for (int x = 0; x < w.cols; ++x) visit(w.at(y, x)); };
+        // Neighboring cells with a level are one pool. Its dry bank can still slide under the water, so take that along. If
+        // the level is under everything that can wear away, the cell is a drain.
+        const auto held = [&](int i) { return w.f[LEVEL][i] > std::max(-1e8f, w.f[erosion::ZMIN][i]) && w.f[erosion::Z][i] < 1e5f && !(w.f[SRC][i] > 0); };
+        std::vector<int> open;
+        const auto visit = [&](int i) { if (springOf[i] < 0 && held(i)) springOf[i] = float(now.size()), open.push_back(i); };
+        cells([&](int first) {
+            double size = 0;
+            for (visit(first); !open.empty(); ++size) {
+                const int i = open.back();
+                open.pop_back();
+                for (int j : {i - 1, i + 1, i - w.stride, i + w.stride}) visit(j);
             }
+            if (size) now.push_back({first, size});
+        });
+        d.pars.pools = int(now.size());
+        cells([&](int i) { if (w.f[SRC][i] > 0) springOf[i] = float(now.size()), now.push_back({i, w.f[SRC][i]}); });
         if (now.size() > Device::maxSprings) throw std::runtime_error("The map has too many springs");
-        for (int k = 0; k < int(now.size()); ++k) springOf[now[k].cell] = float(k);
         now.swap(springs);
         adopt(now);
-        findPools();
+        must(d.clearPools());
         total.assign(springs.size(), 0), measures = 0;
         updates = 0;  // Trace the rivers again.
         w.hasLoad = true, stale = true;

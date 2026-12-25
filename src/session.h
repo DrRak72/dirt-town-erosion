@@ -302,6 +302,7 @@ class Session {
     SRWLOCK gate = SRWLOCK_INIT;
     Totals totals{};                 // Guarded by `gate`.
     std::string notice;              // Guarded by `gate`.
+    double dug = 0;                  // Soil that others moved, in cubic meters at 1 m cells. Physics thread only.
     SedimentBudget sediment;         // Physics thread only.
     Recycler recycler;               // Physics thread only.
     Loan loan;                       // Physics thread only.
@@ -765,6 +766,8 @@ class Session {
             for (int k = 0; k < 64; ++k) {
                 const int i = w.at(by + k / 8, bx + k % 8);
                 Spot& p = s.spot[k];
+                // Loose soil that settles by itself moves less than this.
+                if (const float other = std::abs(p.z - w.f[Z][i] - s.made[k]); p.z < offMap && w.f[Z][i] < offMap && other > .3f) dug += other;
                 w.f[Z][i] = p.z;
                 if (s.detail && !p.portions.empty()) w.portions[i] = std::move(p.portions);
                 else if (!w.portions.empty()) w.portions.erase(i);
@@ -896,7 +899,7 @@ class Session {
     // The sand that each spring brings depends on the map and on the speed of the bed. Measure it once for each, and keep
     // it in a small file.
     struct SupplyHeader {
-        char tag[8]{'S', 'U', 'P', 'P', 'L', 'Y', '0', '1'};
+        char tag[8]{'S', 'U', 'P', 'P', 'L', 'Y', '0', '2'};
         uint64_t key{};
         int springs{};
         float bed{};
@@ -1029,12 +1032,13 @@ class Session {
         connect(w);
         w.prime();
 
-        // An untouched map can measure its springs as it goes. On a worn one, measure on the map as it was.
+        // An untouched map can measure its springs as it goes. On a worn one, or once a player digs, measure on the map as it was.
         const auto before = copyMap(w);
         std::unique_ptr<World> young;  // The river on an untouched map when it began to measure, with soil that erodes at real speed.
         std::vector<Inlet> then;       // What the springs brought at that time.
         double age = 0;                // River days until then.
         const bool worn = restore(*before) > .1;
+        dug = 0;
         bool follows = !worn;  // The river started on the original map with these springs, so its own sand counts.
         Split split = Split::of(speed);
         float bed = worn ? split.bed() : split.early(0);
@@ -1153,6 +1157,9 @@ class Session {
                 if (!known(bed).springs.empty()) supply();
             }
 
+            // The first truckloads that a player moves can turn the river.
+            if (follows && dug > 20) follows = false, learned = 0, sampling = false;
+
             // Change the speed of the bed once the springs' sand at that speed is known.
             split = Split::of(speed);
             const bool early = !worn && days < Split::days;
@@ -1178,7 +1185,7 @@ class Session {
             // Measure beside the river for the next speed of the bed. A worn river also needs the original map's sand. An
             // untouched one goes through its first hours only once, and the measurement goes on from there.
             const float need = want != bed ? want : early || known(bed).ready ? split.bed() : bed;
-            if (recycle && !known(need).ready && !(follows && (need == split.early(sampleFrom) || learned < sampleFrom))) {
+            if (recycle && !known(need).ready && !(follows && (need == split.early(sampleFrom) || !young))) {
                 if (!trial || trial->bed() != need) {
                     trial.reset();
                     measure(need, [&] {

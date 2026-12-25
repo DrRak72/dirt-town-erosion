@@ -53,10 +53,10 @@ FLOW float divide(float a, float b) { return a / b; }
 #define INDEX
 #define KERNEL(name) FLOW void name(View v, int i, unsigned* flags = nullptr)
 // The pool of a cell that holds a level, or -1. Sloshing in a pool takes no soil off the map, but a drain takes all of it.
-FLOW int poolOf(const View& v, int i) { return v(SID, i) < 0 ? -1 : v.t.pools[int(v(SID, i))]; }
+FLOW int poolOf(const View& v, int i) { return v(LEVEL, i) > -1e8f && !(v(SRC, i) > 0) ? int(v(SID, i)) : -1; }
 FLOW float drains(const View& v, int i) {
     const int k = poolOf(v, i);
-    return k < 0 ? 1 : v.t.flows[k].lost;
+    return k < 0 ? 1 : v.t.pools[k].lost;
 }
 #define DRAINS(i) drains(v, i)
 #define GIVES(i, depth) v(GIVEN, i) += depth
@@ -249,9 +249,9 @@ template <int only> __global__ void bedPasses(View view, int slides) {
     Crew<only> run(view);
     const View& v = run.v;
     run([&](int i) { poolCells(v, i); });
-    run([&](int i) { sumPool(v, i); });
+    run([](int) {}, [&] { if (!blockIdx.x && !threadIdx.x) sumPools(v); });
     run([&](int i) { upstreamCells(v, i); });
-    run([&](int i) { mixFaces(v, i), nextPool(v, i); });
+    run([&](int i) { mixFaces(v, i); });
     run([&](int i) { mixCells(v, i), planDrains(v, i), soak(v, i); });
     run([&](int i) { planBanks(v, i); });
     run([&](int i) { planShares(v, i); });
@@ -330,7 +330,7 @@ bool Device::open(int tiles) {
     CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks[0], waterPasses<-1>, crew, 0));
     CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks[1], bedPasses<-1>, crew, 0));
     CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks[2], surveyPasses<-1>, crew, 0));
-    teams = cooperative ? processors * *std::min_element(blocks, blocks + 3) : 0;
+    teams = cooperative && !apart ? processors * *std::min_element(blocks, blocks + 3) : 0;
     constexpr size_t MiB = 1024 * 1024, perTile = size_t(planes) * 256;
     size_t free, total;
     CHECK(cudaMemGetInfo(&free, &total));
@@ -352,7 +352,7 @@ bool Device::open(int tiles) {
         };
         take(t.tiles, capacity), take(t.where, capacity), take(t.order, capacity), take(t.flags, 2 * size_t(capacity)), take(t.marks, 2 * size_t(capacity));
         take(t.pace, 1), take(t.wet, 2 * size_t(capacity)), take(t.changed, 1), take(t.courses, maxSprings);
-        take(t.roots, 2 * maxSprings), take(t.rows, maxSprings), take(t.shares, maxSprings), take(t.pools, maxSprings), take(t.flows, maxSprings), take(t.brought, 1);
+        take(t.roots, 2 * maxSprings), take(t.rows, maxSprings), take(t.shares, maxSprings), take(t.pools, maxSprings), take(t.brought, 1);
         take(t.slots, maxBatch), take(t.batch, size_t(maxBatch) * planes * 64);
         return size_t(at - base);
     };
@@ -512,9 +512,8 @@ bool Device::sendShares(int springs) {
     TOGPU(shares, springs);
     return wait();
 }
-bool Device::sendPools(int springs) {
-    TOGPU(pools, springs);
-    CHECK(cudaMemsetAsync(gpu.flows, 0, maxSprings * sizeof *gpu.flows, WORK));
+bool Device::clearPools() {
+    CHECK(cudaMemsetAsync(gpu.pools, 0, maxSprings * sizeof *gpu.pools, WORK));
     return wait();
 }
 bool Device::takeBrought() {

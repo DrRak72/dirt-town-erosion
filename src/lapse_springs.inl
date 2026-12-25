@@ -18,8 +18,8 @@ __global__ void traceTiles(View v, int* changed, unsigned* awake, int turn, int 
         dist[at] = v(DIST, j), owner[at] = v(OWNER, j);
     }
     if (!c) ever = 0;
-    const float spring = v(SID, i);
     const bool wet = flowing(v, i);
+    const float spring = wet || !(v(LEVEL, i) > -1e8f) ? v(SID, i) : -1;  // The dry bank of a pool isn't a spring yet.
     bool more = true;
     for (int pass = 0; pass < 8 && more; ++pass) {
         __syncthreads();
@@ -79,36 +79,28 @@ __global__ void courseCells(View v, const int* rows, Course* sums) {
 // also push water out of the pool and back. So sand comes only with water that leaves the pool for good, and soil leaves
 // the map only with water that comes in for good, beyond what waves move.
 constexpr float slosh = 1;  // Meters over the whole pool.
-FLOW bool leads(const View& v, int i) { const int k = poolOf(v, i); return k >= 0 && k == int(v(SID, i)); }
 CELLS(poolCells) {
     const int k = poolOf(v, i);
     if (k < 0) return;
-    Pool& pool = v.t.flows[k];
+    Pool& pool = v.t.pools[k];
     const float net = v(GIVEN, i);
     atomicAdd(&pool.net, net), atomicAdd(&pool.out, fmaxf(0.f, net)), atomicAdd(&pool.cells, 1.f);
 }
-CELLS(sumPool) {
-    if (!leads(v, i)) return;
-    Pool& pool = v.t.flows[poolOf(v, i)];
-    const float river = pool.river + pool.net, least = -slosh * pool.cells;
-    pool.gives = fmaxf(0.f, river);
-    pool.lost = river < least ? fminf(1.f, (least - river) / (pool.out - pool.net)) : 0;
-    pool.river = fminf(0.f, fmaxf(least, river));
-}
-CELLS(nextPool) {
-    if (!leads(v, i)) return;
-    Pool& pool = v.t.flows[poolOf(v, i)];
-    pool.net = pool.out = pool.cells = 0;
+FLOW void sumPools(const View& v) {
+    for (int k = 0; k < v.q.pools; ++k) {
+        Pool& pool = v.t.pools[k];
+        const float river = pool.river + pool.net, least = -slosh * pool.cells;
+        pool.gives = river > 0 ? river / pool.out : 0;
+        pool.lost = river < least ? fminf(1.f, (least - river) / (pool.out - pool.net)) : 0;
+        pool.river = fminf(0.f, fmaxf(least, river));
+        pool.net = pool.out = pool.cells = 0;
+    }
 }
 // Water enters with the sand that its river picked up before the map, as a share of the discharge.
 CELLS(upstreamCells) {
     const int k = int(v(SID, i)), pool = poolOf(v, i);
     if (k < 0) return;
-    float water = v(SRC, i) * v.q.tick;
-    if (pool >= 0) {
-        const Pool all = v.t.flows[pool];
-        water = all.gives > 0 ? all.gives * fmaxf(0.f, v(GIVEN, i)) / all.out : 0;
-    }
+    const float water = pool < 0 ? v(SRC, i) * v.q.tick : fmaxf(0.f, v(GIVEN, i)) * v.t.pools[pool].gives;
     const float sand = water * v.t.shares[k];
     v(S, i) += sand;
     atomicAdd(v.t.brought, double(sand));

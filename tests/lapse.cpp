@@ -101,8 +101,30 @@ void trial() {
     int steps = 1;
     while (!run.step()) ++steps;
     const double share = run.springs()[0].share;
-    std::printf("  a trial of %d updates gives %.2f%% sand\n", steps, 100 * share);
-    CHECK(run.bed() == 10 && share > 0 && share < .15);
+    // Without the slow steps of the first hours, it would take 9090.
+    CHECK(run.bed() == 10 && share > 0 && share < .15 && steps > 15000);
+    // It can go on from a river that has those hours behind it.
+    float bed = 1;
+    double days = 0;
+    const auto old = copyMap(*map);
+    Lapse first(*old, settings(1), bed, true);
+    first.measuring = true;
+    for (int k = 0; k < settling / first.beat(); ++k) first.update(false);
+    for (; days < sampleFrom; days += first.beat() * bed / 86400) {
+        if (const float now = Split::of(5000).early(days); now != bed) {
+            first.store();
+            for (size_t i = 0; i < old->size(); ++i) old->f[K][i] *= now / bed;
+            bed = now, first.bed(bed), first.load();
+        }
+        first.update();
+    }
+    first.store();
+    Trial rest(copyMap(*old, 1 / bed), settings(10), 10, days, first.springs);
+    int more = 1;
+    while (!rest.step()) ++more;
+    const double later = rest.springs()[0].share;
+    std::printf("  a trial of %d updates gives %.2f%% sand, and %d more after the river's first hours give %.2f%%\n", steps, 100 * share, more, 100 * later);
+    CHECK(more < 6000 && std::abs(later / share - 1) < .2);
     CHECK(!std::memcmp(start.data(), map->f[Z], start.size() * 4));
     // The river adopts what the trial found. A spring that the trial didn't have brings the mean.
     Lapse river(*map, settings(1), 1, true);
@@ -210,7 +232,7 @@ void pools() {
     const auto map = pond(10, 16);
     for (int y = 0; y < pondSize; ++y)
         for (int x = 0; x < pondSize; ++x)
-            if (std::hypot(x - 47.5f, y - 47.5f) < 14) map->f[LEVEL][map->at(y, x)] = 16;
+            if (std::hypot(x - 47.5f, y - 47.5f) < 20) map->f[LEVEL][map->at(y, x)] = 16;  // Its bank is still dry.
     map->mark(), map->prime();
     const auto around = [&] {
         double sum = 0;
@@ -220,7 +242,7 @@ void pools() {
     const std::vector<float> start(map->f[Z], map->f[Z] + map->size());
     const double before = around();
     Lapse water(*map, settings(10), 10, true);
-    CHECK(water.springs.size() > 500);
+    CHECK(water.springs.size() == 1);
     for (auto& s : water.springs) s.share = .01;
     double most = 0;
     for (int k = 0; k < 600; ++k) {
@@ -232,6 +254,25 @@ void pools() {
     const double cut = dug(*map, start), river = water.brought() / .01;
     std::printf("  slides move %.0f m3 and %.0f m3 of water leaves the pool, the springs bring sand for %.0f, and %.1f m3 of soil leaves\n", cut, most, river, left);
     CHECK(cut > 1000 && most > 100 && std::abs(river / most - 1) < .15 && left < .01 * cut);
+}
+
+// Some cards can't combine the passes in one launch. They get the same bed.
+void alone() {
+    const auto dig = [](bool apart) {
+        lapse::Device::apart = apart;
+        auto map = valley(10);
+        Lapse river(*map, settings(10), 10, true);
+        river.measuring = true;
+        for (int k = 0; k < 400; ++k) river.update();
+        river.store();
+        lapse::Device::apart = false;
+        return map;
+    };
+    const auto one = dig(false), many = dig(true), before = valley(1);
+    double moved = 0, gap = 0;
+    for (size_t i = 0; i < one->size(); ++i) moved += std::abs(double(one->f[Z][i]) - before->f[Z][i]), gap += std::abs(double(one->f[Z][i]) - many->f[Z][i]);
+    std::printf("  with the passes one by one, %.1f%% of the soil that moved ends up elsewhere\n", 100 * gap / moved);
+    CHECK(moved > 10 && gap < .1 * moved);
 }
 
 // The bed waits at the limit when the game doesn't take the changes.
@@ -261,6 +302,7 @@ int main() try {
     dry();
     slides();
     pools();
+    alone();
     limit();
     std::puts("lapse: passed");
 } catch (const std::exception& e) {

@@ -1428,9 +1428,9 @@ void untilRunning() {
 }
 int busiest = 0;  // Most columns written in a second.
 // Play at up to about twice the normal speed until `ready`. The measurement of the springs' sand runs between the river's
-// updates, so `share` leaves it the time that it has in play.
+// updates, so `share` leaves it the time that it has in play. That can take almost a minute.
 template <class Ready> void play(Water& water, Ready ready, bool share = true) {
-    const auto deadline = GetTickCount64() + patience;
+    const auto deadline = GetTickCount64() + (share ? 4 : 1) * patience;
     for (int s = 0; !ready(); ++s) {
         const int before = writes;
         const auto began = GetTickCount64();
@@ -1521,8 +1521,9 @@ void lapseTrouble(Water& water) {
     values["speed"] = "5000";
     leaving(site);
 
-    // The river measures its own sand and takes the bed's speed up in steps. It runs on when the card has no room to
-    // measure the sand for the last step beside it.
+    // The river takes the bed's speed up in steps, and measures its own sand from day 0.75. Once a player digs, that sand
+    // doesn't count, so the mod measures on a copy of the original map at once. The river runs on when the card has no
+    // room for that.
     turn();
     key = true;
     for (const auto deadline = GetTickCount64() + patience; !session || session->backend != 3; Sleep(1)) {
@@ -1534,9 +1535,11 @@ void lapseTrouble(Water& water) {
     renderBudget.percent = 100;
     CHECK(session->bedSpeed <= 1);
     play(water, [] { return session->riverDays >= .1; }, false);
-    CHECK(session->bedSpeed == 2);
-    play(water, [] { return session->riverDays >= .8; }, false);
-    CHECK(logged("Can't measure the springs' sand") && session->backend == 3);
+    CHECK(session->bedSpeed == 2 && !logged("Can't measure the springs' sand"));
+    for (int z = 300; z < 340; ++z) for (int x = 180; x < 200; ++x) ground[at(z, x)].thickness[2] -= 1;
+    play(water, [] { return logged("Can't measure the springs' sand"); }, false);
+    CHECK(session->riverDays < .7 && session->backend == 3);
+    play(water, [] { return session->riverDays >= .3; }, false);
     CHECK(session->bedSpeed == 5 && session->measuringSand);
     lapse::Device::reserve = reserve;
 
