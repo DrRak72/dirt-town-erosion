@@ -130,7 +130,9 @@ FLOW float spare(const View& v, int i) {
     const bool rows = y == 0 || y == v.q.rows - 1;
     const int in = (rows ? y : x) == 0 ? 1 : -1, most = (rows ? v.q.rows : v.q.cols) - 1;
     const auto bed = [&](int cells) { const int d = (cells < most ? cells : most) * in; return v(BED, shift(v, i, rows ? 0 : d, rows ? d : 0)); };
-    const float behind = bed(8), slope = fminf((bed(16) - behind) / 8, (bed(40) - behind) / 32) / v.q.dx;
+    // Where the river bends, there can be no water straight inland from here, and so no tile.
+    const float behind = bed(8), near = bed(16), away = bed(40), none = near < 1e5f || away < 1e5f ? 1e9f : 0;
+    const float slope = fminf(near < 1e5f ? (near - behind) / 8 : none, away < 1e5f ? (away - behind) / 32 : none) / v.q.dx;
     return fmaxf(0.f, v(BED, i) - behind + 8 * v.q.dx * clampf(slope, spill, .1f));
 }
 CELLS(planCells) {

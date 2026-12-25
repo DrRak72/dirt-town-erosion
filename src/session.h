@@ -102,6 +102,7 @@ class Session {
     std::atomic<bool> measuringSand{};
     std::atomic<int> gpuPercent{FrameBudget::initial};
     std::string deviceError;  // Read only after the worker publishes a negative backend.
+    std::string takeNotice() { Lock lock(gate); return std::exchange(notice, {}); }  // A problem that the log should name.
     Link link;                 // Simulation thread only. The caller reads the game's queues into it.
     double stepMs{1000. / 60}; // Real time between steps, smoothed.
     // The game callbacks share a lock. Count only the running stage so map
@@ -300,6 +301,7 @@ class Session {
     bool waterReady{};               // Guarded by `gate` with nextWater.
     SRWLOCK gate = SRWLOCK_INIT;
     Totals totals{};                 // Guarded by `gate`.
+    std::string notice;              // Guarded by `gate`.
     SedimentBudget sediment;         // Physics thread only.
     Recycler recycler;               // Physics thread only.
     Loan loan;                       // Physics thread only.
@@ -969,25 +971,52 @@ class Session {
             }
         std::sort(score.begin(), score.end());
     }
-    void timeLapse() {
-        try {
-            runLapse();
-        } catch (const std::runtime_error& e) {
-            deviceError = e.what();
-            backend = -1;
-        }
+    // One round of writing the rest of the bed. Returns true when nothing is left.
+    bool writeRest(World& w, const Params& p, std::vector<int>& busy, std::vector<int>& ending) {
+        const bool fresh = copyWater(w);
+        if (stage != Stage::Unloading) begin(w, p, busy, ending);
+        else if (fresh) prioritize(w, busy, ending);
+        return flush(w, p, busy, ending);
     }
-    void runLapse() {
+    int untilNext(const std::vector<int>& busy) const {  // Game time between two rounds.
+        return std::accumulate(busy.begin(), busy.end(), 0) < columnsPerSecond() ? 125 : 1000;
+    }
+    void timeLapse() {
+        World w(frame.rows, frame.cols);
+        std::vector<int> busy(size_t(blocksX) * blocksZ, 0);  // Columns on their way to each block, roughly.
+        Params p = defaults(1);
+        try {
+            return runLapse(w, busy, p);
+        } catch (const std::exception& e) {
+            deviceError = e.what();
+        }
+        // The card failed. The next solver starts from the game's ground, so write the rest of the bed first.
+        if (stage == Stage::Running) {
+            std::deque<Sample> batch;
+            std::vector<int> ending;
+            for (int64_t next = clockMs;;) {
+                while (clockMs < next && !stop) Sleep(5);
+                if (stop) return;
+                take(w, batch, busy, float(sediment.times));
+                if (writeRest(w, p, busy, ending)) break;
+                next = clockMs + untilNext(busy);
+            }
+            if (unloadWanted) {
+                stage = Stage::Done;
+                return;
+            }
+        }
+        backend = -1;
+    }
+    void runLapse(World& w, std::vector<int>& busy, Params& p) {
         GpuPacing pace{gpuPercent, stop, unloadWanted};
         const auto paced = [&](auto work) {
             const Timer timer;
             work();
             pace.pause(timer.ms(), 1);
         };
-        World w(frame.rows, frame.cols);
         closeEdges(w, frame, recipe);
         std::deque<Sample> batch;
-        std::vector<int> busy(size_t(blocksX) * blocksZ, 0);  // Columns on their way to each block, roughly.
         while (!scanned) {
             if (stop) return;
             take(w, batch, busy, 1);
@@ -1003,8 +1032,9 @@ class Session {
         // An untouched map can measure its springs as it goes. On a worn one, measure on the map as it was.
         const auto before = copyMap(w);
         const bool worn = restore(*before) > .1;
+        bool follows = !worn;  // The river started on the original map with these springs, so its own sand counts.
         Split split = Split::of(speed);
-        float bed = worn ? split.bed() : split.start();
+        float bed = worn ? split.bed() : split.early(0);
         const auto soil = [&](float ratio) {
             for (size_t i = 0; i < w.size(); ++i) w.f[K][i] *= ratio;
         };
@@ -1015,7 +1045,7 @@ class Session {
         };
         soil(bed);
         sediment.times = bed;
-        Params p = parameters(bed);
+        p = parameters(bed);
         w.leads = true;
         Lapse river(w, p, bed, false);
         river.ahead(solverOnly ? 1e9f : 1.5f);
@@ -1032,24 +1062,45 @@ class Session {
         }
         river.store();
 
-        std::map<int, std::vector<Inlet>> supplies;  // By speed of the bed. Empty: not measured yet.
-        const auto known = [&](float times) -> const std::vector<Inlet>& {
-            const auto [at, fresh] = supplies.try_emplace(int(times));
-            if (fresh) at->second = loadSupply(*before, times);
-            return at->second;
+        struct Supply {
+            bool ready = false;          // Don't measure again.
+            std::vector<Inlet> springs;  // Empty: the springs follow the river's own water.
         };
-        const auto learn = [&](float times, const std::vector<Inlet>& springs) {
-            supplies[int(times)] = springs;
-            saveSupply(*before, times, springs);
+        std::map<int, Supply> supplies;  // By speed of the bed.
+        const auto known = [&](float times) -> const Supply& {
+            const auto [at, fresh] = supplies.try_emplace(int(times));
+            if (fresh) {
+                at->second.springs = loadSupply(*before, times);
+                at->second.ready = !at->second.springs.empty() || river.springs.empty();
+            }
+            return at->second;
         };
         std::unique_ptr<Trial> trial;
         double learned = 0;     // River days for which the springs have followed the river's own water.
         bool sampling = false;  // Those days count toward the average.
         const auto supply = [&] {
-            river.measuring = known(bed).empty();
-            if (!river.measuring) river.adopt(known(bed));
+            const auto& found = known(bed).springs;
+            river.measuring = found.empty();
+            if (!river.measuring) river.adopt(found);
+            learned = 0, sampling = false;
         };
-        supply();
+        // Do a part of the measurement for one speed. `work` returns true when it's complete. If the card has no room for a
+        // second river, the first one runs on without it.
+        const auto measure = [&](float times, auto work) {
+            try {
+                if (!work()) return;
+                supplies[int(times)] = {true, trial->springs()};
+                saveSupply(*before, times, trial->springs());
+            } catch (const std::exception& e) {
+                supplies[int(times)] = {true, {}};
+                Lock lock(gate);
+                notice = std::string("Can't measure the springs' sand beside the river. ") + e.what();
+            }
+            trial.reset();
+            if (times == bed) supply();
+        };
+        if (worn) supply();
+        else river.measuring = true;
         stage = Stage::Running;
         std::vector<std::pair<float, int>> score;
         std::vector<Job> out;
@@ -1065,9 +1116,11 @@ class Session {
             while (clockMs < next && !(unloadWanted && stage != Stage::Unloading)) {
                 if (stop) return;
                 if (trial && stage == Stage::Running) {
-                    bool ready = false;
-                    paced([&] { ready = trial->step(); });
-                    if (ready) learn(trial->bed(), trial->springs()), trial.reset();
+                    measure(trial->bed(), [&] {
+                        bool ready = false;
+                        paced([&] { ready = trial->step(); });
+                        return ready;
+                    });
                 } else Sleep(5);
             }
             if (stop) return;
@@ -1077,30 +1130,31 @@ class Session {
             take(w, batch, busy, bed);
             if (unloadWanted) {
                 trial.reset();
-                const bool fresh = copyWater(w);
-                if (stage != Stage::Unloading) {
-                    // The water takes its soil along, as it did all the time.
-                    for (size_t i = 0; i < w.size(); ++i)
-                        w.carryOut(int(i), double(w.f[S][i]) + w.f[M][i]), w.f[S][i] = w.f[M][i] = 0;
-                    begin(w, p, busy, ending);
-                } else if (fresh) prioritize(w, busy, ending);
-                if (flush(w, p, busy, ending)) {
+                if (writeRest(w, p, busy, ending)) {
                     stage = Stage::Done;
                     return;
                 }
-                next = now + (std::accumulate(busy.begin(), busy.end(), 0) < columnsPerSecond() ? 125 : 1000);
+                next = now + untilNext(busy);
                 owed = 0;
                 continue;
             }
             if (stage == Stage::Unloading) stage = Stage::Running;  // Switched on again before the soil was all written.
             const auto from = std::chrono::steady_clock::now();
             copyWater(w);
-            if (const int v = outletVersion; v != plumbed) plumbed = v, connect(w), river.connect();
+            if (const int v = outletVersion; v != plumbed) {
+                plumbed = v, connect(w), river.connect();
+                // Other springs bring other sand. Until a new measurement is ready, each one keeps its share.
+                for (int k : {SRC, LEVEL}) std::memcpy(before->f[k], w.f[k], w.size() * 4);
+                trial.reset(), supplies.clear();
+                follows = false, learned = 0, sampling = false;
+                if (!known(bed).springs.empty()) supply();
+            }
 
             // Change the speed of the bed once the springs' sand at that speed is known.
             split = Split::of(speed);
-            const float want = !worn && days < Split::days ? split.start() : split.bed();
-            if (want != bed && !known(want).empty()) {
+            const bool early = !worn && days < Split::days;
+            const float want = early ? split.early(days) : split.bed();
+            if (want != bed && (early || known(want).ready || !recycle)) {
                 // The soil in the water now stands for more or less of the bed.
                 double load = 0;
                 for (size_t i = 0; i < w.size(); ++i) {
@@ -1114,30 +1168,38 @@ class Session {
                 sediment.owed *= sediment.times / bed, sediment.times = bed;
                 p = parameters(bed);
                 river.bed(bed);
-                supply();
-            } else if (worn && river.measuring) supply();
+                // The river's own sand counts if all of it was measured at one speed.
+                follows &= early && !sampling;
+                if (!follows) supply();
+            }
             // Measure beside the river for the next speed of the bed. A worn river also needs the original map's sand.
-            const float need = want != bed ? want : worn && river.measuring ? bed : split.bed();
-            if (known(need).empty() && (need != bed || worn)) {
-                if (!trial || trial->bed() != need) trial.reset(), trial = std::make_unique<Trial>(copyMap(*before, need), parameters(need), need);
+            const float need = want != bed ? want : early || known(bed).ready ? split.bed() : bed;
+            if (recycle && !known(need).ready && !(follows && need == split.early(sampleFrom))) {
+                if (!trial || trial->bed() != need) {
+                    trial.reset();
+                    measure(need, [&] {
+                        trial = std::make_unique<Trial>(copyMap(*before, need), parameters(need), need);
+                        return false;
+                    });
+                }
             } else trial.reset();
 
             const double water = speed / double(bed), day = river.beat() * bed / 86400;
             owed += passed * water;
             // The card is too slow for this speed, or the game can't take the changes. Skip the time instead of the erosion.
-            if (owed > water) skipped += owed / water - 1, owed = water;
+            if (const double most = std::max(water, river.beat()); owed > most) skipped += (owed - most) / water, owed = most;
             const int updates = int(owed / river.beat());
             bool waited = false;
             if (updates) {
                 river.load();
                 river.clean(!recycle);
-                if (!recycle) learned = 0, sampling = false;
+                if (!recycle) follows = false, learned = 0, sampling = false;
                 const Timer spent;
                 for (int k = 0; k < updates && !stop && !unloadWanted; ++k) {
                     // The river waits when the game's ground falls behind, so that it keeps its course.
-                    if (k % 16 == 0 && !solverOnly && (waited = river.waiting() > river.tiles() / 8)) break;
+                    if (k % 16 == 0 && !solverOnly && (waited = river.waiting() > 8 + river.tiles() / 8)) break;
                     if (spent.ms() > (trial ? 125 : 225)) break;
-                    if (river.measuring && !worn && !sampling && learned >= sampleFrom) sampling = true, river.startMeasuring();
+                    if (river.measuring && (follows || known(bed).ready) && !sampling && learned >= sampleFrom) sampling = true, river.startMeasuring();
                     paced([&] { river.update(); });
                     owed -= river.beat(), days += day, learned += day;
                 }
@@ -1145,7 +1207,10 @@ class Session {
                 brought += (river.brought() - broughtBefore) * bed, broughtBefore = river.brought();
                 if (sampling && learned >= Split::days) {
                     river.hold(), sampling = false;
-                    learn(bed, river.springs);
+                    if (known(bed).springs.empty()) {
+                        supplies[int(bed)] = {true, river.springs};
+                        if (follows) saveSupply(*before, bed, river.springs);
+                    } else supply();
                 }
             }
             rank(w, p, score);
@@ -1154,7 +1219,7 @@ class Session {
             if (crowded == 0 || crowded == 240) rough = crowded > 0;
             p.step = rough || waited ? .10f : step;  // Fewer and larger changes when the game can't keep up.
             workMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
-            riverDays = float(days), bedSpeed = bed, measuringSand = trial || river.measuring;
+            riverDays = float(days), bedSpeed = bed, measuringSand = trial || (river.measuring && !river.springs.empty());
             {
                 Lock lock(gate);
                 flowing.assign(w.live.begin(), w.live.end());
@@ -1404,7 +1469,12 @@ class Session {
     void begin(World& w, const Params& p, const std::vector<int>& busy, std::vector<int>& ending) {
         if (!lapse) loan.forgive(w, recycler);
         count(w);
-        const double held = report().water, dropped = drop(w, p, true) * frame.dx * frame.dx;
+        const double held = report().water;
+        if (lapse) {  // The water takes its soil along, as it did all the time.
+            for (size_t i = 0; i < w.size(); ++i)
+                w.carryOut(int(i), double(w.f[S][i]) + w.f[M][i]), w.f[S][i] = w.f[M][i] = 0;
+        }
+        const double dropped = drop(w, p, true) * frame.dx * frame.dx;
         if (!lapse) recycler.collect(w, true);
         const auto writes = prioritize(w, busy, ending);
         slowReplies = 0;

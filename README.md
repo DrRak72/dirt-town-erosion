@@ -82,7 +82,7 @@ In the time lapse, speed is how many times faster than in real time the river ag
 | 1,000 | 86 seconds | The water runs 200 times faster, and each pass changes the bed 5 times as much. |
 | 5,000 | 17 seconds | The water runs 500 times faster, and each pass changes the bed 10 times as much. |
 
-A river changes the most in its first two days. On a map that nobody has changed, the bed takes one step slower for that long, which keeps the river on its course.
+A river changes the most in its first two days. On a map that nobody has changed, the bed starts at its real speed and takes the steps in the table up at river days 0.1, 0.5, and 2. This keeps the river on its course.
 
 The graphics card, the frame rate, or the game's terrain can hold a fast river back. When that happens, the river skips time and never erosion. It ages more slowly than you asked, but it takes the same course. On an RTX 3080 Ti, the first day of Valley at 5,000 took 26 seconds, because the game needs time to take all of the changes. Maps with more water reach lower speeds: Stonefall reached about 900 and Quackistan about 230.
 
@@ -110,7 +110,7 @@ Springs that put out clean water forever cut every river down to gravel. A real 
 
 ### In a time lapse
 
-Each spring brings as much sand as its own river holds. On a map that nobody has changed, the mod measures that while the river runs through its first two days, and then keeps the average. On a map with changes, or at another bed speed, it measures on a copy of the original map while your river keeps going. It saves the result in `mod_configs\rak_erosion`, one small file for each map and bed speed, so it measures only once.
+Each spring brings as much sand as its own river holds. On a map that nobody has changed, the mod measures that while the river runs through its first two days, and then keeps the average. On a map with changes, at another bed speed, or after you switch a spring on or off, it measures on a copy of the original map while your river keeps going. It saves the result in `mod_configs\rak_erosion`, one small file for each map and bed speed, so it measures only once.
 
 The amounts come from the map itself, so this works on any map. A river still wears its bed down and builds bars. The springs replace part of what it loses, not all of it.
 
@@ -256,9 +256,9 @@ The time lapse keeps the water, the soil in it, and the bed on the card, in `src
 - Mud settles only where the force on the bed is under 0.1 pascals.
 - Up to speed 250, the bed changes at its real rate for each second of water. Above that, each update counts 2, 5, or 10 times, which is the morphological factor in [Delft3D-FLOW](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf). Factors over 10 change the river's course, so the mod doesn't use them.
 
-I tuned it against a run of Valley in real time for 20 river days. At speed 5,000, the map lost 33% more soil than in real time over the first two days, and 2% more from day 2 to day 8. At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. No other map has a real-time run to compare with yet.
+I tuned it against a run of Valley in real time for 20 river days. At speed 5,000, the map lost 1% more soil than in real time over the first two days, and 4% less from day 2 to day 8. At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. No other map has a real-time run to compare with yet.
 
-The mod gives the card the game's ground four times a second and writes the changes back, the largest first. The solver already flows over changes that the game hasn't written yet. If more than an eighth of the wet area gets too far ahead, the river waits.
+The mod gives the card the game's ground four times a second and writes the changes back, the largest first. The solver already flows over changes that the game hasn't written yet. If more than about one cell in 500 gets over 1.2 m ahead, the river waits.
 
 ### Flow
 

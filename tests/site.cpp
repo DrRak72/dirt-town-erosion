@@ -1413,50 +1413,52 @@ void refusals(Water& water) {
 }
 
 #ifdef RAK_EROSION_CUDA
-// The time lapse computes the water by itself, and the game's ground follows it.
-void timeLapse(Water& water, const std::vector<Cell>& first) {
-    const auto logged = [](const char* text) {
-        return std::any_of(logs.begin(), logs.end(), [&](const std::string& l) { return l.find(text) != std::string::npos; });
-    };
-    const auto running = [&] {
-        const auto deadline = GetTickCount64() + patience;
-        for (int i = 0; !session || session->stage != Stage::Running; ++i) {
-            CHECK(on && GetTickCount64() < deadline);
+// ---- The time lapse computes the water by itself, and the game's ground follows it.
+bool logged(const char* text) {
+    return std::any_of(logs.begin(), logs.end(), [&](const std::string& l) { return l.find(text) != std::string::npos; });
+}
+void untilRunning() {
+    const auto deadline = GetTickCount64() + patience;
+    for (int i = 0; !session || session->stage != Stage::Running; ++i) {
+        CHECK(on && GetTickCount64() < deadline);
+        turn();
+        if (i % 20 == 0) Sleep(1);
+    }
+    turn();
+}
+int busiest = 0;  // Most columns written in a second.
+// Play at up to about twice the normal speed until `ready`. The measurement of the springs' sand runs between the river's
+// updates, so `share` leaves it the time that it has in play.
+template <class Ready> void play(Water& water, Ready ready, bool share = true) {
+    const auto deadline = GetTickCount64() + patience;
+    for (int s = 0; !ready(); ++s) {
+        const int before = writes;
+        const auto began = GetTickCount64();
+        for (int i = 0; i < 60 && session; ++i) {
             turn();
-            if (i % 20 == 0) Sleep(1);
+            if (i % 2) Sleep(1);
         }
-    };
-    // Play at up to about twice the normal speed until `ready`.
-    int most = 0;
-    const auto play = [&](auto ready) {
-        const auto deadline = GetTickCount64() + 3 * patience;
-        for (int s = 0; !ready(); ++s) {
-            const int before = writes;
-            const auto began = GetTickCount64();
-            for (int i = 0; i < 60 && session; ++i) {
-                turn();
-                if (i % 2) Sleep(1);
-            }
-            most = std::max(most, writes - before);
-            // The measurement runs between the river's updates. Leave it the time that it has in play.
-            while (session && session->measuringSand && GetTickCount64() - began < 1000) Sleep(5);
-            if (s % 2) water.step();
-            CHECK(GetTickCount64() < deadline);
-        }
-    };
+        busiest = std::max(busiest, writes - before);
+        while (share && session && session->measuringSand && GetTickCount64() - began < 1000) Sleep(5);
+        if (s % 2) water.step();
+        CHECK(GetTickCount64() < deadline);
+    }
+}
+void timeLapse(Water& water, const std::vector<Cell>& first) {
     values["speed"] = "5000", values["gpu budget"] = "100";
     begin();
     renderBudget.percent = 100;  // No player waits for a frame here.
+    turn();
     CHECK(session->lapse && session->backend == 3 && !session->live().native && session->recycle);
     CHECK(logged("time lapse on CUDA at 1 m"));
     // Players dug a channel here, so the mod measures the springs' sand on a copy of the original map. The river runs on.
-    play([] { return session->riverDays >= .3; });
+    play(water, [] { return session->riverDays >= .3; });
     CHECK(session->bedSpeed == 10 && session->measuringSand && clockCards);
-    play([] { return !session->measuringSand; });
+    play(water, [] { return !session->measuringSand; });
     const float known = session->riverDays;
-    play([&] { return session->riverDays >= known + .2; });
+    play(water, [&] { return session->riverDays >= known + .2; });
     CHECK(session->bedSpeed == 10);
-    std::printf("  river day %.2f, %.0f times real time, at most %d columns a second\n", session->riverDays.load(), session->pacedSpeed.load(), most);
+    std::printf("  river day %.2f, %.0f times real time, at most %d columns a second\n", session->riverDays.load(), session->pacedSpeed.load(), busiest);
     int saved = 0;
     WIN32_FIND_DATAW found;
     if (HANDLE h = FindFirstFileW((saves + L"\\*.supply").c_str(), &found); h != INVALID_HANDLE_VALUE) {
@@ -1489,27 +1491,68 @@ void timeLapse(Water& water, const std::vector<Cell>& first) {
 
     // The next start knows the springs' sand.
     begin();
-    play([] { return session->riverDays >= .1; });
+    play(water, [] { return session->riverDays >= .1; });
     CHECK(session->bedSpeed == 10 && !session->measuringSand);
     // A slower bed needs its own measurement.
     values["speed"] = "1000";
-    play([] { return session->measuringSand.load(); });
+    play(water, [] { return session->measuringSand.load(); });
     CHECK(session->bedSpeed == 10);
+    values["speed"] = "5000";
+    play(water, [] { return !session->measuringSand; });
+    // So does a map with another set of springs. With the first set back, the mod remembers.
+    const auto springs = outlets;
+    outlets.resize(4), table(0x244C0, outlets);
+    play(water, [] { return session->measuringSand.load(); });
+    outlets = springs, table(0x244C0, outlets);
+    play(water, [] { return !session->measuringSand; });
+    leaving(site);
+}
+// A map that nobody has changed, and solvers that fail.
+void lapseTrouble(Water& water) {
+    ground = untouched;
+    turn();
+    // In real time, the river moves too.
+    values["speed"] = "1", values["gpu budget"] = "100";
+    begin();
+    renderBudget.percent = 100;
+    play(water, [] { return session->riverDays > 0; });
+    CHECK(session->bedSpeed == 1);
+    std::puts("  the river moves at speed 1");
     values["speed"] = "5000";
     leaving(site);
 
-    // Nobody has changed this map, so the river measures its own sand and starts with a slower bed.
-    ground = untouched;
+    // The river measures its own sand and takes the bed's speed up in steps. It runs on when the card has no room to
+    // measure the sand for the last step beside it.
     turn();
-    begin();
-    play([] { return session->riverDays >= .1; });
+    key = true;
+    for (const auto deadline = GetTickCount64() + patience; !session || session->backend != 3; Sleep(1)) {
+        CHECK(GetTickCount64() < deadline);
+        turn();
+    }
+    const size_t reserve = std::exchange(lapse::Device::reserve, SIZE_MAX);
+    untilRunning();
+    renderBudget.percent = 100;
+    CHECK(session->bedSpeed <= 1);
+    play(water, [] { return session->riverDays >= .2; }, false);
+    CHECK(session->bedSpeed == 2);
+    play(water, [] { return session->riverDays >= .6; }, false);
+    CHECK(logged("Can't measure the springs' sand") && session->backend == 3);
     CHECK(session->bedSpeed == 5 && session->measuringSand);
+    lapse::Device::reserve = reserve;
 
-    // When the card refuses a solver, the next one takes over.
-    session->backend = -1;
-    turn();
-    CHECK(session && !session->lapse && session->live().native);
-    running();
+    std::printf("  without a second river, the bed reached speed %.0f on river day %.2f\n", session->bedSpeed.load(), session->riverDays.load());
+
+    // When the solver fails, the mod writes the rest of the bed, and the next solver takes over.
+    const auto springs = outlets;
+    outlets.clear();
+    for (int k = 0; k <= lapse::Device::maxSprings; ++k) outlets.push_back({k % 64 * 4 + X0, k / 64 * 4 + Z0, -100002, .001f});
+    table(0x244C0, outlets);
+    play(water, [] { return !session->lapse; }, false);
+    outlets = springs, table(0x244C0, outlets);
+    std::printf("  the solver stopped with %.2f m3 not written\n", ended.pending);
+    CHECK(logged("too many springs") && ended.cut > 10 && ended.pending < std::max(1., .02 * ended.cut));
+    CHECK(session->live().native);
+    untilRunning();
     CHECK(session->backend == 1);
     session->backend = -1;
     turn();
@@ -1530,11 +1573,6 @@ void timeLapse(Water& water, const std::vector<Cell>& first) {
 
 int main(int count, char** words) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-#ifdef RAK_EROSION_CUDA
-    char only[] = "lapse";
-    char* alone[] = {words[0], only};
-    if (count < 2) count = 2, words = alone;
-#endif
     if (count < 2) {
         const auto start = [&](const char* mode) {
             return _popen(("\"" + std::string(words[0]) + "\" " + mode + " 2>&1").c_str(), "r");
@@ -1545,13 +1583,17 @@ int main(int count, char** words) {
             while (std::fgets(line, sizeof line, f)) std::fputs(line, stdout);
             return _pclose(f) == 0;
         };
+        bool good = true;
+        std::vector<FILE*> runs;
+#ifdef RAK_EROSION_CUDA
+        for (const char* mode : {"lapse", "trouble"}) runs.push_back(start(mode));
+#else
         // These fixtures wait for low-priority builders. Running the simulations
         // alongside them would starve the builders.
-        bool good = true;
         for (const char* mode : {"native", "startup", "reload"}) good &= finish(start(mode));
-        std::vector<FILE*> runs;
         for (const char* mode : {"solo", "guest", "host", "fastest", "edge", "recycle", "refused", "packet", "diagnostic"})
             runs.push_back(start(mode));
+#endif
         for (FILE* f : runs) good &= finish(f);
         std::puts(good ? "site: passed" : "site: FAILED");
         return !good;
@@ -1563,6 +1605,7 @@ int main(int count, char** words) {
     else if (mode == "native") std::puts("native shutdown");
     else if (mode == "packet") std::puts("co-op final send");
     else if (mode == "lapse") std::puts("Time lapse in the mod");
+    else if (mode == "trouble") std::puts("Time lapse with failures");
     else std::printf("%s, %d minutes\n", mode.c_str(), mode == "fastest" || mode == "refused" ? 3 : mode == "edge" || mode == "recycle" ? 5 : 20);
     static MLApi a;
     connectApi(a);
@@ -1592,6 +1635,7 @@ int main(int count, char** words) {
     else if (mode == "diagnostic") diagnostic(first);
 #ifdef RAK_EROSION_CUDA
     else if (mode == "lapse") timeLapse(*water, first);
+    else if (mode == "trouble") lapseTrouble(*water);
 #endif
     else if (mode == "solo") solo(*water, first);
     else if (mode == "packet") receding(), bend(), lastPacket();

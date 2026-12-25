@@ -289,6 +289,7 @@ void report() {
                                    t.dropped, t.carried, t.water);
         nextProgress = now + 30000;
     }
+    if (const auto notice = s.takeNotice(); !notice.empty()) api->Log(modId, "%s", notice.c_str());
     if (now < nextLog) return;
     nextLog = now + 30000;
     const auto t = s.report();

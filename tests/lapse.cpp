@@ -51,7 +51,9 @@ void speeds() {
     const auto bed = [](float speed) { return Split::of(speed).bed(); };
     CHECK(bed(1) == 1 && bed(100) == 1 && bed(250) == 1 && bed(251) == 2 && bed(500) == 2 && bed(1000) == 5);
     CHECK(bed(2500) == 10 && bed(5000) == 10 && bed(10000) == 10);
-    CHECK(Split::of(100).start() == 1 && Split::of(500).start() == 1 && Split::of(1000).start() == 2 && Split::of(5000).start() == 5);
+    const auto early = [](float speed, double day) { return Split::of(speed).early(day); };
+    CHECK(early(5000, 0) == 1 && early(5000, .1) == 2 && early(5000, .5) == 5 && early(5000, 2) == 10);
+    CHECK(early(1000, .2) == 2 && early(1000, 1) == 5 && early(1000, 3) == 5 && early(500, 0) == 1 && early(500, 1) == 2 && early(100, 1) == 1);
 }
 
 // Erode for an eighth of a day. Every cubic meter must be on the bed, in the water, or off the map, whatever the speed.
@@ -119,6 +121,54 @@ void trial() {
     CHECK(river.brought() > 0);
 }
 
+// Switching off one river's spring renumbers the other river's spring. The other river must go on like a river alone.
+void switched() {
+    const auto one = valley(5);
+    const auto lone = copyMap(*one);
+    Lapse alone(*lone, settings(5), 5, true);
+    for (int k = 0; k < 450; ++k) alone.update(false);
+    alone.measuring = true;
+    for (int k = 0; k < 1000; ++k) alone.update();
+    auto both = std::make_unique<World>(rows, 2 * cols);
+    for (int k : {Z, ZMIN, K, TC, SAND, LEVEL, EDGE, SRC})
+        for (int y = 0; y < rows; ++y)
+            for (int x = 0; x < 2 * cols; ++x) both->f[k][both->at(y, x)] = one->f[k][one->at(y, x % cols)];
+    both->mark(), both->prime();
+    Lapse river(*both, settings(5), 5, true);
+    for (int k = 0; k < 450; ++k) river.update(false);
+    river.measuring = true;
+    for (int k = 0; k < 1000; ++k) river.update();
+    const size_t cells = river.springs.size() / 2;
+    CHECK(river.rivers == 2);
+    for (int x = 0; x < cols; ++x) both->f[SRC][both->at(2, x)] = 0;
+    river.store();
+    river.connect();
+    CHECK(river.springs.size() == cells);
+    for (int k = 0; k < 600; ++k) river.update(), alone.update();
+    const double share = river.springs[0].share, wanted = alone.springs[0].share;
+    std::printf("  a river brings %.2f%% sand after the other river's spring closed, and %.2f%% alone\n", 100 * share, 100 * wanted);
+    CHECK(river.rivers == 1 && wanted > .001 && std::abs(share / wanted - 1) < .1);
+}
+
+// A map can start dry, and water can come later.
+void dry() {
+    auto map = valley(5);
+    std::vector<float> source(map->f[SRC], map->f[SRC] + map->size());
+    std::fill_n(map->f[SRC], map->size(), 0.f);
+    map->mark(), map->prime();
+    Lapse river(*map, settings(5), 5, false);
+    CHECK(river.springs.empty() && river.tiles() == 0);
+    for (int k = 0; k < 10; ++k) river.load(), river.update(), river.store();
+    CHECK(river.waiting() == 0 && river.brought() == 0);
+    std::copy(source.begin(), source.end(), map->f[SRC]);
+    river.connect();
+    for (int k = 0; k < 300; ++k) river.update();
+    river.store();
+    double water = 0;
+    for (size_t i = 0; i < map->size(); ++i) water += map->f[H][i];
+    CHECK(river.springs.size() > 5 && water > 100);
+}
+
 // The bed waits at the limit when the game doesn't take the changes.
 void limit() {
     auto map = valley(10);
@@ -141,6 +191,8 @@ int main() try {
     CHECK(std::abs(quick.cut / real.cut - 1) < .15 && apart(real, quick) < .35);
     CHECK(apart(quick, game) < .02);
     trial();
+    switched();
+    dry();
     limit();
     std::puts("lapse: passed");
 } catch (const std::exception& e) {

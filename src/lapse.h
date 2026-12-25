@@ -45,6 +45,7 @@ struct Span { int from, to, steps; bool survey; };                   // Some of 
 struct Course { float flow, sand; };
 struct Device {
     static constexpr int maxSprings = 4096, maxBatch = 256;
+    static inline size_t reserve = size_t(1536) << 20;  // Bytes of video memory to leave for the renderer.
     float* device{};
     float *pin{}, *packed{};     // Room for one whole plane on the host and on the card.
     // Each of these has a copy on the host.
@@ -106,7 +107,7 @@ struct Device {
 namespace erosion {
 // How to reach a speed: seconds of water for each second of play, and how many times faster than in real time the bed
 // changes. The river keeps its real course best with a slow bed, so use the slowest step for which the card can still
-// run the water. In the first two days a river changes the most, so begin one step slower.
+// run the water. In the first two days a river changes the most, so begin in real time and take the steps up one by one.
 struct Split {
     static constexpr float steps[] = {1, 2, 5, 10}, usual = 250, days = 2;
     int step{};
@@ -116,7 +117,8 @@ struct Split {
         return s;
     }
     float bed() const { return steps[step]; }
-    float start() const { return steps[std::max(0, step - 1)]; }
+    // The speed of the bed on an untouched map after so many days of erosion.
+    float early(double day) const { return steps[std::min(step, day < .1 ? 0 : day < .5 ? 1 : day < Split::days ? 2 : 3)]; }
 };
 
 struct Inlet {
@@ -324,13 +326,13 @@ class Lapse {
         d.slice.dx = p.dx, d.slice.band = p.band, d.slice.n2 = p.n2, d.slice.nudge = false, d.slice.hasLoad = true;
         try {
             must(d.open(int(std::min(w.live.size() + 2, size_t(20000)))));
+            slot.assign(w.live.size(), 0);
+            soak.assign(w.size(), 0);
+            connect();
         } catch (...) {
             d.close();
             throw;
         }
-        slot.assign(w.live.size(), 0);
-        soak.assign(w.size(), 0);
-        connect();
     }
     ~Lapse() { d.close(); }
     Lapse(const Lapse&) = delete;
@@ -364,6 +366,9 @@ class Lapse {
         sort([](int) { return 0; });
         for (const auto& k : fixed) send(w.f[k[0]], k[1]);
         send(springOf.data(), lapse::SID);
+        // The springs have other numbers now. Forget which one feeds each cell.
+        std::fill_n(d.pin, size_t(d.end) * 64, lapse::blank(lapse::DIST));
+        must(d.send(lapse::DIST));
     }
     // Bring the sand that was measured for each of these springs. A spring that isn't among them brings the mean.
     void adopt(const std::vector<Inlet>& from) {

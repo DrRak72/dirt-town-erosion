@@ -271,7 +271,9 @@ template <int only> __global__ void surveyPasses(View view) {
 // ---- Memory, transfers, and the order of the launches
 #define CHECK(call) do { const cudaError_t status = (call); if (status != cudaSuccess) return fail(#call, status); } while (0)
 #define WORK static_cast<cudaStream_t>(stream)
-#define ON(kernel) kernel<<<(end * 64 - 64 + 127) / 128, 128, 0, WORK>>>
+// CUDA refuses a launch without blocks, but a dry map has no tiles.
+#define BLOCKS(size) std::max(1, (end * 64 - 64 + (size) - 1) / (size))
+#define ON(kernel) kernel<<<BLOCKS(128), 128, 0, WORK>>>
 #define VIEWS slice.end = end * 64; const View v{device, {gpu.tiles}, slice, pars, gpu, count, false}
 // Run every pass of a kernel in one launch, whose blocks wait for each other.
 template <class... Types> static cudaError_t launch(void (*kernel)(Types...), int blocks, cudaStream_t stream, Types... values) {
@@ -285,12 +287,13 @@ template <int first, class Go, int... k> static void each(std::integer_sequence<
 // Run passes number `first` to `first + count - 1` in launches of their own.
 #define APART(kernel, first, count, ...) \
     each<first>(std::make_integer_sequence<int, count>(), [&](auto k) { \
-        kernel<decltype(k)::value><<<(end * 64 - 64 + crew - 1) / crew, crew, 0, WORK>>>(__VA_ARGS__); \
+        kernel<decltype(k)::value><<<BLOCKS(crew), crew, 0, WORK>>>(__VA_ARGS__); \
     })
 #define TOHOST(name, count) CHECK(cudaMemcpyAsync(host.name, gpu.name, size_t(count) * sizeof(*host.name), cudaMemcpyDeviceToHost, WORK))
 #define TOGPU(name, count) CHECK(cudaMemcpyAsync(gpu.name, host.name, size_t(count) * sizeof(*host.name), cudaMemcpyHostToDevice, WORK))
 bool Device::fail(const char* what, int status) {
     std::snprintf(failure, sizeof failure, "%.160s (%s)", what, cudaGetErrorString(cudaError_t(status)));
+    cudaGetLastError();  // Another river on this card must not report this error as its own.
     return false;
 }
 struct Blanks { float values[planes]; };
@@ -315,11 +318,10 @@ bool Device::open(int tiles) {
     CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks[1], bedPasses<-1>, crew, 0));
     CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks[2], surveyPasses<-1>, crew, 0));
     teams = cooperative ? processors * *std::min_element(blocks, blocks + 3) : 0;
-    // Keep space for the renderer.
     constexpr size_t MiB = 1024 * 1024, perTile = size_t(planes) * 256;
     size_t free, total;
     CHECK(cudaMemGetInfo(&free, &total));
-    const size_t budget = std::min(768 * MiB, free - std::min(free, 1536 * MiB));
+    const size_t budget = std::min(768 * MiB, free - std::min(free, reserve));
     capacity = int(std::min(size_t(tiles), budget / perTile));
     if (capacity < 256 && capacity < tiles) {
         std::snprintf(failure, sizeof failure, "Not enough free video memory");
@@ -366,6 +368,7 @@ void Device::close() {
     device = pin = packed = nullptr, tablesGpu = tablesHost = stream = nullptr;
 }
 bool Device::wait() {
+    // This keeps a processor core busy. An event that lets the thread sleep would make each update almost 1 ms longer.
     CHECK(cudaGetLastError());
     CHECK(cudaStreamSynchronize(WORK));
     return true;
