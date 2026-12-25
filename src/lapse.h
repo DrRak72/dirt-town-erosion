@@ -4,11 +4,11 @@
 // river's course the same as in real time, so it makes up as much of the speed as the graphics card allows. The bed makes
 // up the rest, by at most 10. At more than that, the bed would change faster than the water can answer.
 //
-// The springs bring sand, because a real river has flowed over the same kind of ground before it reaches the map. How
+// The springs bring soil, because a real river has flowed over the same kind of ground before it reaches the map. How
 // much differs between maps and between speeds of the bed. So a copy of the map runs for two days of erosion first, and
-// each spring then brings the average share of sand that its river's own water held.
+// each spring then brings the average share of soil that its river's own water held.
 //
-// The solver needs CUDA and a grid of 1 m cells.
+// The solver needs CUDA. It runs on a grid of 1 m cells, or of 25 cm cells at a much lower speed.
 #pragma once
 #include "gpu.h"
 
@@ -20,10 +20,11 @@ enum Plane { H, Q, R, S, M, EXPORT_MASS, REM, Z, LIFT, SPEED, MIX, MIXS, SRC, LE
              C, CM, VX, VZ, PX, PZ, KEEP, SQ, SR, MQ, MR,
              FULL,     // Depth of the water. H leaves out the part that lies too deep to matter for waves.
              GROUND,   // Height of the ground in the game.
+             FIRST,    // Height of the original ground.
              BED,      // GROUND with the changes in ACC.
              ACC, DEP, DEPS, LAG, ZMIN, KD, TC, GRAVEL, SAND, SHUT, PEAK, SOAK,
              TAU, TE, SPARE, KT, FALL, EDDY, GAP, DROP, FEED, SPIN, ROUGH, SWEEP,
-             DZ, DS, DM, DDEP, DDS, DLAG,
+             DZ, DS, DDEP, DDS, DLAG,
              SID,      // Number of the spring in this cell, or -1.
              OWNER,    // Number of the spring that this water comes from, or -1.
              DIST,     // Distance to that spring along the water, in cells.
@@ -124,9 +125,10 @@ namespace erosion {
 struct Split {
     static constexpr float steps[] = {1, 2, 5, 10}, usual = 250, days = 2;
     int step{};
-    static Split of(float speed) {
+    // Water on a grid of `cell` meters costs 1 / cell^3 as much: more cells, and more steps for each second.
+    static Split of(float speed, float cell = 1) {
         Split s;
-        while (s.step < 3 && speed > usual * steps[s.step]) ++s.step;
+        while (s.step < 3 && speed > usual * cell * cell * cell * steps[s.step]) ++s.step;
         return s;
     }
     float bed() const { return steps[step]; }
@@ -171,7 +173,7 @@ class Lapse {
                                           {SHUT, lapse::SHUT}, {EDGE, lapse::EDGE}};
     static constexpr int shared[][2] = {{ACC, lapse::ACC}, {DEP, lapse::DEP}, {DEPS, lapse::DEPS}, {LAG, lapse::LAG}, {PEAK, lapse::PEAK},
                                         {S, lapse::S}, {M, lapse::M}, {OUT_, lapse::EXPORT_MASS}, {OUT_REM, lapse::REM}};
-    static constexpr int fixed[][2] = {{SRC, lapse::SRC}, {LEVEL, lapse::LEVEL}};
+    static constexpr int fixed[][2] = {{SRC, lapse::SRC}, {LEVEL, lapse::LEVEL}, {FIRST, lapse::FIRST}};
     static constexpr int results[][2] = {{H, lapse::FULL}, {TE, lapse::TE}};
 
     void must(bool ok) const { if (!ok) throw std::runtime_error(d.failure); }
@@ -179,6 +181,7 @@ class Lapse {
     void send(const float* from, int plane) {
         for (int t = 1; t < d.end; ++t)
             if (d.host.where[t] < 0) std::fill_n(d.pin + t * 64, 64, lapse::blank(plane));
+            else if (closed(plane, d.host.where[t])) std::fill_n(d.pin + t * 64, 64, float(lockedCell));
             else for (int r = 0, i = corner(d.host.where[t]); r < 8; ++r) std::memcpy(d.pin + t * 64 + r * 8, from + i + r * w.stride, 32);
         must(d.send(plane));
     }
@@ -194,6 +197,7 @@ class Lapse {
         visit(soak.data(), lapse::SOAK);
         if (d.pars.commit) visit(w.f[erosion::Z], lapse::GROUND);
     }
+    bool closed(int plane, int b) const { return plane == lapse::SHUT && !reached.empty() && !reached[b]; }
     // Give each live block a tile, and take back the tiles of the others.
     bool residency() {  // True if a tile got another block.
         std::vector<int> gone, fresh;
@@ -228,7 +232,9 @@ class Lapse {
                 for (int k = 0; k < lapse::planes; ++k) std::fill_n(tile(n, k), 64, lapse::blank(k));
                 const auto fill = [&](const float* from, int k) { for (int r = 0; r < 8; ++r) std::memcpy(tile(n, k) + r * 8, from + i + r * w.stride, 32); };
                 kept(fill);
-                for (const auto& k : fromGame) fill(w.f[k[0]], k[1]);
+                for (const auto& k : fromGame)
+                    if (closed(k[1], b)) std::fill_n(tile(n, k[1]), 64, float(lockedCell));
+                    else fill(w.f[k[0]], k[1]);
                 for (const auto& k : fixed) fill(w.f[k[0]], k[1]);
                 fill(springOf.data(), lapse::SID);
                 // The rest of an update that is already running needs these.
@@ -388,15 +394,17 @@ class Lapse {
     int rivers = 0;
     bool measuring = false;  // The springs follow the sand in the river's own water.
     double payback = 0;      // Seconds of erosion over which lost soil comes back, or 0 to keep no accounts.
+    // By block: whether the game's own water got near. The bed stays as it is in the other blocks. Empty: no block waits.
+    std::vector<uint8_t> reached;
     static constexpr double mostSand = .15;  // By volume, in the water of a spring.
 
     // The world holds the water in H and the ground in Z. `commit` is for a world without a game.
     Lapse(World& world, const Params& p, float bed, bool commit) : w(world) {
-        d.pars = {p.n2, p.ws, 0, p.tcdep, p.armor, p.coarse, p.side, p.dx, p.dtmax, p.cap, 0, bed, 2, commit ? 1e9f : .5f, .35f, w.rows, w.cols, w.bc, commit, 0};
+        d.pars = {p.n2, p.ws, 0, p.tcdep, p.armor, p.coarse, p.side, p.dx, p.dtmax, p.cap, 0, bed, 2 * p.dx, commit ? 1e9f : .5f, .35f, w.rows, w.cols, w.bc, commit, 0};
         d.pars.kdep = defaults(bed).kdep;
         d.slice.dx = p.dx, d.slice.band = p.band, d.slice.n2 = p.n2, d.slice.nudge = false, d.slice.hasLoad = true;
         try {
-            must(d.open(int(std::min(w.live.size() + 2, size_t(20000)))));
+            must(d.open(int(std::min(w.live.size() + 2, size_t(p.dx < .5f ? 48000 : 20000)))));
             slot.assign(w.live.size(), 0);
             soak.assign(w.size(), 0), counted.assign(w.size(), 0), ownerOf.assign(w.size(), -1), distance.assign(w.size(), 1e9f);
             connect();
@@ -546,7 +554,7 @@ class Lapse {
 // Copy what a measurement needs: the ground, its soil, and the water. `soil` scales how fast the soil erodes.
 inline std::unique_ptr<World> copyMap(const World& w, float soil = 1) {
     auto copy = std::make_unique<World>(w.rows, w.cols);
-    for (int k : {Z, H, SRC, LEVEL, EDGE, ZMIN, K, TC, MIX, SAND, SHUT, DEP, DEPS, LAG, ACC}) std::memcpy(copy->f[k], w.f[k], w.size() * 4);
+    for (int k : {Z, FIRST, H, SRC, LEVEL, EDGE, ZMIN, K, TC, MIX, SAND, SHUT, DEP, DEPS, LAG, ACC}) std::memcpy(copy->f[k], w.f[k], w.size() * 4);
     for (size_t i = 0; i < w.size(); ++i) copy->f[K][i] *= soil;
     copy->mark(), copy->prime();
     return copy;

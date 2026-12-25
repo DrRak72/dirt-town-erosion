@@ -14,14 +14,14 @@
 // Never load more than a built-up stretch downstream can pass along. Soil settles where the current weakens,
 // not where it was loaded. In the game, a flat stretch 100 m below Valley's spring rose 4.5 m over its
 // original ground in 18 minutes and dammed the river, and then the dam burst. Soil can still fill a lake up
-// to its original water level, as a delta does. The limit fades where the bed nears the gravel line.
+// to its original water level, as a delta does. The limit fades where the bed nears the depth limit.
 #pragma once
 #include "physics.h"
 #include <queue>
 
 namespace erosion {
 // Water carries a full load of returned soil where the bed is this far under the original ground, in
-// meters, and none at the original ground. The gravel line is at 10 m.
+// meters, and none at the original ground. Cuts stop at 10 m.
 inline constexpr float fullLoad = 4;
 // A stretch that has risen this far, in meters, gets no more soil than its water can carry.
 inline constexpr float fullBed = .5f;

@@ -30,6 +30,7 @@ enum { H, Z, Q, R, SRC, LEVEL, S, ACC, DEP, LAG, ZMIN, K, TC, MIX, EDGE, OUT_, S
        MOVED,  // Cumulative change acknowledged by the game, for subcell reconstruction.
        PEAK,   // Strongest shear that contributed to an outstanding cut.
        OFFSET, // Translate a depth survey to the bed used for the next flow calculation.
+       FIRST,   // Height of the map's original ground, or 0 where it doesn't matter. Its own slopes don't slide.
        OUT_REM, // Low bits of cumulative export after rounding to the shared float array.
        EDDY,   // Turbulence from eddies behind drops, hydraulic jumps, and seams between currents (m2/s2).
        GAP,    // Height of the main current's lower edge over the bed behind a drop. Under 0 once it has landed.

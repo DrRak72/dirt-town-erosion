@@ -109,9 +109,34 @@ struct Ground {
         return (*rivers)[size_t(r) * frame.cols + c] != 0;
     }
 
-    // The gravel bed always fits into the column: maps come with 10 m of ground above the column's base.
+    float limit{cutLimit};      // Meters under the original surface where cuts stop. 0 for no limit.
+    std::vector<uint8_t> kept;  // By column: original ground here stays, but deposits on it can wash away.
+
+    // A column as water finds it.
+    Cell layers(uint32_t index) const {
+        const Cell c = thaw(column[index], materials, (*original)[index]);
+        return limit > 0 ? c : deepen(c, materials);
+    }
+    // Keep the bed at the map's edge and around the springs. The river that continues past the edge holds up the bed
+    // there, and without it the outlet drops and the cut works its way up the whole river.
+    template <class Springs> void keep(const Springs& springs) {
+        const auto& g = surface.grid;
+        const int edge = std::max(1, int(std::lround(1 / g.size))), reach = 4 * edge;
+        kept.assign(size_t(g.w) * g.h, 0);
+        for (int z = 0; z < g.h; ++z)
+            for (int x = 0; x < g.w; ++x)
+                if (z < edge || x < edge || z >= g.h - edge || x >= g.w - edge) kept[size_t(z) * g.w + x] = 1;
+        for (const auto& s : springs)
+            for (int z = std::max(0, s.z - g.z0 - reach); z <= std::min(g.h - 1, s.z - g.z0 + reach); ++z)
+                for (int x = std::max(0, s.x - g.x0 - reach); x <= std::min(g.w - 1, s.x - g.x0 + reach); ++x) {
+                    const int dz = z - (s.z - g.z0), dx = x - (s.x - g.x0);
+                    if (dz * dz + dx * dx <= reach * reach) kept[size_t(z) * g.w + x] = 1;
+                }
+    }
+    // The height where every cut stops. Maps come with 10 m of ground above the column's base.
     float line(uint32_t index) const {
-        return std::max((*original)[index] - gravelDepth, column[index].base + gravelBed);
+        const float last = limit > 0 ? std::max((*original)[index] - limit, column[index].base + lastSoil) : layers(index).base + lastSoil;
+        return !kept.empty() && kept[index] ? std::max(last, (*original)[index]) : last;
     }
     // Visit the flow cells of a block that lie on the map: k is 0 to 63.
     template <class Visit> void cells(int block, Visit visit) const {
@@ -180,7 +205,7 @@ struct Ground {
             if (native) {
                 const float height = column[cell].height();
                 if (!std::isfinite(height)) return clear(s.spot[k]);
-                const auto l = surveySoil(thaw(column[cell], materials, (*original)[cell]), materials, line(uint32_t(cell)),
+                const auto l = surveySoil(layers(uint32_t(cell)), materials, line(uint32_t(cell)),
                                           (*original)[cell], river);
                 s.spot[k] = {height, l.room > 0 ? l.rate : 0, l.threshold, l.lag, l.room, l.sandy, l.mix,
                              shutUntil[cell].state(now, stuck), exit(r, c)};
@@ -188,7 +213,7 @@ struct Ground {
                 return;
             }
             const int n = columns(r, c, [&](int, uint32_t i) {
-                const auto l = surveySoil(thaw(column[i], materials, (*original)[i]), materials, line(i), (*original)[i], river);
+                const auto l = surveySoil(layers(i), materials, line(i), (*original)[i], river);
                 z += column[i].height();
                 if (!(l.rate > 0 && l.room > 0)) return;
                 rate += l.rate, room += l.room, sandy += l.sandy * l.rate;
@@ -330,7 +355,7 @@ struct Ground {
         p.size = columns(r, c, [&](int i, uint32_t id) {
             index[i] = id;
             before[i] = column[id];
-            p.column[i] = amount < 0 ? thaw(before[i], materials, (*original)[id]) : before[i];
+            p.column[i] = amount < 0 ? layers(id) : before[i];
             p.line[i] = line(id);
             p.original[i] = (*original)[id];
             p.depth[i] = depth[id] > 0 && depth[id] < 1e4f ? depth[id] : 0;
@@ -375,14 +400,16 @@ struct Ground {
         const uint32_t i = uint32_t(r) * frame.cols + c;
         if (!surface.available(i, true)) return 0;
         const auto* depth = reinterpret_cast<const float*>(surface.terrain.depths);
-        const float water = depth[i];
         const Cell before = column[i];
         const float height = before.height();
+        // The water of a time lapse covers the bed that it cut, and leaves other columns dry.
+        const bool own = !std::isnan(shape.surface);
+        const float water = own ? shape.surface < INFINITY ? std::max(.05f, shape.surface - height) : 0 : depth[i];
         if (!(water >= 0 && water < 1e4f) || !std::isfinite(height)) return 0;
         Cell next = before;
         if (amount < 0) {
             // A dry face can retreat only while the current still touches it.
-            if (water <= .002f) {
+            if (water <= .002f && !own) {
                 const auto wet = [&](int face, int offset) {
                     return (shape.bank & face) && depth[i + offset] > damp && depth[i + offset] < 1e4f;
                 };
@@ -398,7 +425,7 @@ struct Ground {
                         for (int k = 1; k < n; ++k) {
                             const int m = int(i) + k * delta[dir];
                             if (!surface.available(m, true) || column[m].height() <= column[j].height() ||
-                                !look(thaw(column[m], materials, (*original)[m]), materials, line(m),
+                                !look(layers(m), materials, line(m),
                                       (*original)[m], inRiver(m / frame.cols, m % frame.cols)).room) intact = false;
                         }
                         if (intact) return true;
@@ -422,14 +449,14 @@ struct Ground {
                     }
                 }
             }
-            next = thaw(before, materials, (*original)[i]);
+            next = layers(i);
             const float floor = line(i);
             const float shear = !shape.failurePath && shape.shear > 0 ? shape.shear : INFINITY;
             const auto soil = look(next, materials, floor, (*original)[i], inRiver(r, c), shear);
             if (!cut(next, materials, floor, std::min(-amount, soil.room), (*original)[i])) return 0;
         } else {
             // A delayed deposit can settle on the receding shore up to its last wet level.
-            const float room = water > .002f ? water : nativeShore[i] - height;
+            const float room = own ? amount : water > .002f ? water : nativeShore[i] - height;
             const int type = shape.sandShare > .5f && materials.sand >= 0 ? materials.sand : materials.fine;
             if (!fill(next, materials, std::min({amount, shape.limit, room}), type, shape.sandShare)) return 0;
         }

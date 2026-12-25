@@ -90,7 +90,15 @@ The graphics card, the frame rate, or the game's terrain can hold a fast river b
 
 With the other solvers, speed changes only how fast the water erodes and how much soil it can carry. The game runs the water in real time, so at high speeds the channel can change before the water catches up. Don't read that speed as time. Above 200 the mod also lends the water extra soil, because a real river couldn't carry enough. The log leaves borrowed soil out of the amount in the water.
 
-To use the 25 cm solver on an NVIDIA card, set `time lapse = 0`. It applies the next time you start erosion.
+The time lapse uses a grid of 1 m cells. To run it on the map's own 25 cm columns, set `fine time lapse = 1` before you start erosion. Banks and bars get finer, but the grid has 16 times as many cells and needs shorter steps, so it runs about 40 times slower. On an RTX 3080 Ti, the water on Valley runs about 18 times faster than in real time, so an untouched river takes about 25 minutes to reach day 1. It also needs about 3 GB more memory. If the card can't run it, the mod uses 1 m.
+
+To use the 25 cm solver without a time lapse, set `time lapse = 0`. It applies the next time you start erosion.
+
+### Floods and deep cuts
+
+The time lapse runs far ahead of the water that you see. When you open a spring wide, the new flood digs only within 8 m of the game's own water, so dry ground stays as it is until the water arrives.
+
+A spring that holds a level gives as much water as it takes to keep that level. When the river downstream gets deeper, it can turn into a flood. To add water, raise the flow instead.
 
 ### What happens when you stop
 
@@ -108,17 +116,17 @@ After the water drops its load, the final message lists skipped cuts and fills i
 
 ## Soil from the springs
 
-Springs that put out clean water forever cut every river down to gravel. A real river arrives with soil from the land upstream. With `recycle` on (the default), the springs bring soil too.
+Springs that put out clean water forever cut every river as deep as it can go. A real river arrives with soil from the land upstream. With `recycle` on (the default), the springs bring soil too.
 
 ### In a time lapse
 
-Each spring starts with as much sand as its own river holds. On a map that nobody has changed, the mod measures that while the river runs through its first two days, and then keeps the average. For another bed speed, on a map with changes, or after you switch a spring on or off, it measures on a copy of the map while your river keeps going. The copy goes through the river's first hours in slow steps too, because a small stream that starts fast digs another course and holds more sand. The mod saves the result in `mod_configs\rak_erosion`, one small file for each map and bed speed, so it measures only once.
+Each spring starts with as much soil as its own river holds. On a map that nobody has changed, the mod measures that while the river runs through its first two days, and then keeps the average. For another bed speed, on a map with changes, or after you switch a spring on or off, it measures on a copy of the map while your river keeps going. The copy goes through the river's first hours in slow steps too, because a small stream that starts fast digs another course and holds more soil. The mod saves the result in `mod_configs\rak_erosion`, one small file for each map and bed speed, so it measures only once. The 25 cm grid has its own files.
 
-Some springs hold a pool at a fixed level. Those bring sand only with the water that leaves the pool, not with the waves inside it.
+Some springs hold a pool at a fixed level. Those bring soil only with the water that leaves the pool, not with the waves inside it.
 
-That alone replaces only part of what a river loses, so all the soil that leaves the map comes back too. The mod counts it for each river. After the first two river days, the springs add the missing soil, spread over about 10 river days. A river that loses more gets more back, until as much comes in as goes out. The soil comes back as sand, because the current would carry mud straight through again.
+That alone replaces only part of what a river loses, so all the soil that leaves the map comes back too. The mod counts it for each river. After the first two river days, the springs add the missing soil, spread over about 10 river days. A river that loses more gets more back, until as much comes in as goes out.
 
-The amounts come from the map itself, so this works on any map. A river still wears its bed down and builds bars, but the loss levels off. On Valley at speed 5,000, the river is short 56,000 m³ of soil on average from day 20 to day 40, and 55,000 m³ from day 40 to day 60. It swings between 17,000 and 77,000 m³ as the lower river fills up and digs itself out. Without the return, it's short 164,000 m³ on day 60 and still losing more.
+The amounts come from the map itself, so this works on any map. A river still wears its bed down and builds bars, but the loss levels off. On Valley at speed 5,000, the river is short 4,200 m³ of soil on day 40 and 5,400 m³ on day 60, after 82,000 m³ has gone off the map and come back.
 
 The missing soil waits with your save, the same as with the other solvers. See [Soil and saves](#soil-and-saves).
 
@@ -128,13 +136,13 @@ Soil that a river carries off the map comes back in the water of the springs tha
 
 The river still carves first. Spring water picks up more soil as the bed wears down, and once the bed is 4 m under its original level, the water arrives with all the soil that the river's currents and eddies hold up. Soil comes back only where the current can carry it. The rest waits, so it doesn't pile up at a spring.
 
-Piles don't keep growing either. Where the bed has risen more than about 0.5 m, the water upstream takes on only as much soil as that stretch can pass along. A lake can still fill to its original water level. A bed worn 8 m deep gets its soil anyway, so it doesn't wear down to gravel.
+Piles don't keep growing either. Where the bed has risen more than about 0.5 m, the water upstream takes on only as much soil as that stretch can pass along. A lake can still fill to its original water level. A bed worn 8 m deep gets its soil anyway, so it doesn't wear down to the depth limit.
 
 Each river keeps its own soil. The mod traces the water from every spring every 10 seconds, and rivers that meet split their soil by how much their springs flow.
 
 Waiting soil stays with your save. You can also switch erosion off and on without losing it. See [Soil and saves](#soil-and-saves).
 
-Waterfalls and the last stretch before the map edge can still wear down to the gravel line, and lakes and ponds keep the soil that settles in them. If you turn `recycle` off, the mod keeps collecting soil for later.
+Waterfalls can still wear down to the depth limit, and lakes and ponds keep the soil that settles in them. If you turn `recycle` off, the mod keeps collecting soil for later.
 
 ### Soil and saves
 
@@ -153,15 +161,19 @@ The game gives a save no ID that a mod can read, so the ground does that job. Wh
 
 Dirt, topsoil, duff, sand, and clay all erode, sand fastest. Native clay and clay packed to 90% resist about three times as much shear as loose clay. Two-thirds of moraine washes away as fines and the other third stays behind as gravel. Once that gravel is 15 cm thick, it protects the moraine that's left.
 
+In a time lapse, ground that nobody has moved is as tough as a natural streambed. Jet tests on [176 streambeds](https://www.ars.usda.gov/ARSUserFiles/60600505/TechnicalReports/NSLTechnicalReport26.pdf) found that they wear about 100 times more slowly than the freshly tilled fields that the rates for loose soil come from. Sand has no such strength. Soil that a river or a player piled on top of the original ground is loose. The other solvers use the rates for loose soil everywhere, because they only speed up the bed.
+
 Rock, gravel, ore, quartz, asphalt, concrete, ice, and snow stay in place. The mod checks for the stock material names, so this holds even if a custom map changes their strength or price. Anything with a price over 100 is protected too.
 
-Sand moves more slowly near the bed and tends to build bars. Silt and clay travel farther and settle as dirt. When there's room, a mixed deposit keeps the two in separate layers, and a thin sheet of pure mud stays mud even next to a thick sandbar. The game can still move all of this by gravity.
+In a time lapse, water carries every soil as fine grains that settle where the current slows. The soil lands as dirt, or as sand where sand already lies, so a river that cuts dirt leaves dirt.
 
-The model treats ordinary dirt as 25% sand, topsoil as 20%, and clay as 5%. The rest travels as mud. Sand settles 30 times faster than mud, so you can see a lot of it even in a river that cuts through dirt. In a test with 1 m of still water and a load of ordinary dirt, the first two seconds of settling left a deposit that was about 91% sand. Most of the mud was still in the water.
+The other solvers split the soil. Sand moves more slowly near the bed and tends to build bars. Silt and clay travel farther and settle as dirt. When there's room, a mixed deposit keeps the two in separate layers, and a thin sheet of pure mud stays mud even next to a thick sandbar. The game can still move all of this by gravity.
+
+These solvers treat ordinary dirt as 25% sand, topsoil as 20%, and clay as 5%. The rest travels as mud. Sand settles 30 times faster than mud, so you can see a lot of it even in a river that cuts through dirt. In a test with 1 m of still water and a load of ordinary dirt, the first two seconds of settling left a deposit that was about 91% sand. Most of the mud was still in the water.
 
 To see how much sand actually reached the ground, look for `Terrain deposits` in `mods/modloader.log`. It counts successful deposits across all four layers, including soil that later washes away again.
 
-The solver remembers the mixture while it runs. When you restart erosion or load a save, it reads the dirt and sand layers on the current site. Where the bed has risen past the original surface, the solver counts settled dirt as mud and measures the sand fraction by layer thickness. A partial cut removes both fractions in proportion. The mod checks the exposed ground again before forecasting a deeper cut.
+The solver remembers the mixture while it runs. When you restart erosion or load a save, it reads the dirt and sand layers on the current site. Where the bed has risen past the original surface, those solvers count settled dirt as mud and measure the sand fraction by layer thickness. A partial cut removes both fractions in proportion. The mod checks the exposed ground again before forecasting a deeper cut.
 
 This works from the terrain that the game saved or the host sent. It needs no save ID or separate sediment file. It can't recover the original mixture of soil that older versions already converted to sand.
 
@@ -184,15 +196,19 @@ If a column rejects a deposit during shutdown, the mod looks for space through u
 
 Water can leave through open map edges where the last column slopes outward. Erosion near the exit follows the upstream grade, up to 10% over the last eight flow cells.
 
-## The gravel line
+## The depth limit
 
-Water never cuts more than 10 m below a map's original surface. When a cut gets that deep, up to 30 cm of the soil under the line becomes gravel, so the bed looks like gravel and stays put. (Where the game's ground is only 10 m thick, the gravel fills the last 30 cm.) It replaces only soil. Ore and other protected material keep every centimeter.
+Water stops cutting 3 m below a map's original surface, as if it had reached bedrock. The maps have loose soil all the way down, so without a limit a steep river digs a canyon. To change the depth, set `depth limit` to between 1 and 10 meters. The bed there shows the map's own soil. Versions up to 0.8.8 turned the bed into gravel at 10 m, and that gravel stays in your saves.
+
+With `depth limit = 0`, there's no limit. Maps have only about 10 m of soil, so the mod lowers the bottom of the map under the river as it goes. I haven't checked how the game saves ground that lies deeper than that, so keep a copy of your save.
+
+Two places never go below the original surface: the 4 m around each spring, and the outer 1 m of the map. A real river goes on past the edge of the map, and the bed there holds up the bed upstream. Without that, the outlet drops, and the cut works its way up the whole river. Water can still wash away what settled there.
 
 Gravel, rock, or ore closer to the surface stops a cut sooner, and so does the gravel that moraine leaves behind. Many riverbeds come covered in gravel, so they stay where they are.
 
-The original surface and rivers come from the map file, so the line stays where it is even if someone has dug channels or moved water. The mod saves the original river mask next to the ground copy. If yours is from before 0.7.0, the mod recalculates it once in the background.
+The original surface and rivers come from the map file, so the limit stays where it is even if someone has dug channels or moved water. The mod saves the original river mask next to the ground copy. If yours is from before 0.7.0, the mod recalculates it once in the background.
 
-Up to 0.2.4, the line was 0.3 m under original rivers and 1 m under everything else. Water cuts through the gravel beds that those versions left.
+Up to 0.2.4, the limit was 0.3 m under original rivers and 1 m under everything else. Water cuts through the gravel beds that those versions left.
 
 ## Co-op
 
@@ -233,14 +249,14 @@ Other tests cover the following cases.
 - A plume with sharp edges, which must never get muddier than it started.
 - A dam break onto a dry, rough bed. Its front must land close to that of a separate, finer solver.
 - Sediment conservation, grain sorting, settling rates, saturation and drainage, downhill transport, gravity in still water, protected wedges, and thin or mixed deposits.
-- Awkward cases, such as drying shorelines, a diagonal sandbar, repeated cuts and deposits on a sloping 25 cm bed, cuts and fills at the gravel line at the same time, speed changes, blocked writes, and soil that returns to the springs.
+- Awkward cases, such as drying shorelines, a diagonal sandbar, repeated cuts and deposits on a sloping 25 cm bed, cuts and fills at the depth limit at the same time, speed changes, blocked writes, and soil that returns to the springs.
 - Soil that the mod lends to the water, through a speed change and a stop. Every bit must come back, and nothing may change at speed 200.
 
 The `eddies` test compares gusts, sand roughness, a narrow slot, a drowned drop, a hydraulic jump, a pool below a steep slope, a pillar, and two mirrored bends with published values. It also checks that a straight river stays wide, that eddies never create soil, and that the number of threads doesn't change the result.
 
 There's also a 512 by 512 column site that runs the mod and its threads for 20 simulated minutes as solo, guest, and host. Separate runs cover three minutes at speed 10,000, an obstructed outlet, soil that waits across visits in all three modes, and the last co-op send. The co-op tests compare the players' terrain byte for byte. The `diagnostic` case checks for zero terrain writes and unchanged waiting soil in all three roles.
 
-The `lapse` and `site_lapse` tests need an NVIDIA GPU. The first erodes a small valley at two bed speeds, checks that every cubic meter is on the bed, in the water, or off the map, and compares a run through the game with one that skips it. The second runs the whole mod on the made-up site, on a changed map and on an untouched one, and checks that the next solver takes over when the card refuses. It also saves while the river runs, reloads, goes back to older saves, and digs in between. Each time, the soil that waits must equal what the river took from that ground.
+The `lapse` and `site_lapse` tests need an NVIDIA GPU. The first erodes a small valley at two bed speeds, checks that every cubic meter is on the bed, in the water, or off the map, and compares a run through the game with one that skips it. The second runs the whole mod on the made-up site, on a changed map, on an untouched one, and at 25 cm, and checks that the next solver takes over when the card refuses. It also saves while the river runs, reloads, goes back to older saves, and digs in between. Each time, the soil that waits must equal what the river took from that ground.
 
 The native column test checks that the sand fraction stays constant over 10 deposition and erosion cycles, both with and without deposit history. The `reload` site test switches between two sets of saved columns on the same map as solo, host, and guest. It checks both grid sizes and reuses the player slot, site address, and map cache.
 
@@ -270,15 +286,14 @@ With `gpu = 0`, the mod uses the 1 m CPU solver. Set it before you start erosion
 
 ### Time lapse
 
-The time lapse keeps the water, the soil in it, and the bed on the card, in `src/lapse.cu` and the files that it includes. Each update runs two seconds of water in small steps and then changes the bed once. It uses only published river physics, without the limits that the other solvers need for play:
+The time lapse keeps the water, the soil in it, and the bed on the card, in `src/lapse.cu` and the files that it includes. Each update runs two seconds of water in small steps, or half a second at 25 cm, and then changes the bed once. It uses only published river physics, without the limits that the other solvers need for play:
 
-- Digging, banks, and slides use the same soil thresholds and rates as the other solvers.
-- Loose sand and mud slump wherever they're too steep, even on rock and gravel.
-- The sand that a current holds follows [Engelund and Hansen (1967)](https://resolver.tudelft.nl/uuid:81101b08-04b5-4082-9121-861949c336c9). More than that settles, and less picks up loose sand.
-- Mud settles only where the force on the bed is under 0.1 pascals.
-- Up to speed 250, the bed changes at its real rate for each second of water. Above that, each update counts 2, 5, or 10 times, which is the morphological factor in [Delft3D-FLOW](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf). Factors over 10 change the river's course, so the mod doesn't use them.
+- Digging, banks, and slides use the same thresholds as the other solvers. Loose soil wears at the same rate too, and original ground at the rate of a natural streambed.
+- Loose soil slumps wherever it's too steep, even on rock and gravel. The map's own steep ground stays, however steep it is, until water undercuts it.
+- The soil that a current holds follows [Engelund and Hansen (1967)](https://resolver.tudelft.nl/uuid:81101b08-04b5-4082-9121-861949c336c9). More than that settles, and less picks up loose soil.
+- Up to speed 250, or about 4 at 25 cm, the bed changes at its real rate for each second of water. Above that, each update counts 2, 5, or 10 times, which is the morphological factor in [Delft3D-FLOW](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf). Factors over 10 change the river's course, so the mod doesn't use them.
 
-At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. I tuned the higher speeds against a run of Valley in real time, and then compared the other maps without more tuning. These runs use the solver alone, on ground with a single soil, and the soil that leaves the map doesn't come back. The following table shows the soil that each map lost at speed 5,000, compared with real time:
+At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. I tuned the higher speeds against a run of Valley in real time, and then compared the other maps without more tuning. These runs use the solver alone, on ground with a single soil, and the soil that leaves the map doesn't come back. They also come from before the original ground got tougher, so every river in them digs more than it does in this version. The following table shows the soil that each map lost at speed 5,000, compared with real time:
 
 | Map | River days 0 to 2 | After that |
 | --- | --- | --- |

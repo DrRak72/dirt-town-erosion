@@ -1,6 +1,6 @@
 // Preparation, bed force, and turbulence for lapse.cu. One cell at a time, these mirror world.h, eddies.h, and physics.h.
 constexpr float gravity = 9.81f, density = 1000, karman = .4f, grain = .00025f, heavy = 1.65f, stirring = .15f, uneven = .005f;
-constexpr float mudSettle = .001f, trickle = .3f, spill = .01f, scourFraction = .05f;
+constexpr float trickle = .3f, spill = .01f, scourFraction = .05f;
 constexpr float overfall = .3f, plunge = .06f, roller = .07f, wake = 10, bedShare = .2f, reattach = 6, steep = .18f, sheer = .30f, lee = .0135f, recovered = 20;
 constexpr float amplify = 2.2f * 2.2f - 1, seamShare = .004f, tightest = .1f, horseshoe = 3.14f;
 FLOW float clampf(float x, float a, float b) { return fminf(b, fmaxf(a, x)); }
@@ -46,8 +46,7 @@ FLOW float sandRoughness(const View& v, float speed, float depth) {
     return v.q.n2 > 0 ? n * n / v.q.n2 : 1;
 }
 FLOW float sandShare(const View& v, int i) {
-    const float loose = v(DEP, i);
-    if (loose > .02f) return clampf(v(DEPS, i) / loose, 0, 1);
+    if (v(DEP, i) > .02f) return 1;
     return v(KD, i) > 0 && !(v(GRAVEL, i) > 0) ? v(SAND, i) : 0;
 }
 FLOW float grainShare(const View& v, int i) {

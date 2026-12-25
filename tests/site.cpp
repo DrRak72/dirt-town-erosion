@@ -275,8 +275,9 @@ Result run(Water& water, int seconds) {
 }
 
 // Water wears the packed river bed at full speed. Packed ground elsewhere, and a packed fill in the river, wear at a
-// tenth of it.
+// tenth of it. The rows are more than 4 m from the springs, where the original ground stays.
 void packed() {
+    constexpr int row = 40;
     turn();
     const auto rate = [](int z, int x) {
         static Sample s;
@@ -285,13 +286,13 @@ void packed() {
     };
     const auto change = [](int x, uint16_t packing, float rise) {
         for (int i = 0; i < 16; ++i) {
-            auto& c = ground[at(8 + i / 4, x + i % 4)];
+            auto& c = ground[at(row + i / 4, x + i % 4)];
             c.packing = packing, c.thickness[2] += rise;
         }
     };
-    CHECK(std::abs(rate(8, 160) - 1) < .01 && std::abs(rate(8, 352) - 1) < .01);
+    CHECK(std::abs(rate(row, 160) - 1) < .01 && std::abs(rate(row, 352) - 1) < .01);
     change(352, 65535, 0), change(160, 65535, .5f);
-    CHECK(std::abs(rate(8, 160) - .1) < .01 && std::abs(rate(8, 352) - .1) < .01);
+    CHECK(std::abs(rate(row, 160) - .1) < .01 && std::abs(rate(row, 352) - .1) < .01);
     change(352, 32767, 0), change(160, 65535, -.5f);
 }
 
@@ -311,7 +312,8 @@ void smooth(const std::vector<Cell>& start) {
 // `stale` is the share of the cut that the water's own count can miss: it is up to 10 seconds old.
 void inspect(const std::vector<Cell>& start, const Totals& t, double stale = .02) {
     double cut = 0, fill = 0, river = 0, dug = 0;
-    int under = 0, gravelled = 0;
+    int under = 0, deepest = 0;
+    const float deep = values["depth limit"].empty() ? 3 : std::stof(values["depth limit"]);
     for (int z = 0; z < N; ++z)
         for (int x = 0; x < N; ++x) {
             const auto i = at(z, x);
@@ -319,18 +321,22 @@ void inspect(const std::vector<Cell>& start, const Totals& t, double stale = .02
             const float d = h - was;
             (d < 0 ? cut : fill) += std::abs(d) / 16;
             if (d < 0) (x < 256 ? river : dug) -= d / 16;
-            // Cuts stop at the gravel line: 10 m under the original ground, or 30 cm over the column's base.
-            if (d < -.001f && h < std::max(first - 10, ground[i].base + .3f) - .003f) ++under;
+            // Cuts stop at the depth limit, or 30 cm over the column's base, and leave the soil that lies there.
+            const float limit = std::max(first - deep, ground[i].base + .3f);
+            if (d < -.001f && h < limit - .003f) ++under;
+            deepest += d < -.001f && h < limit + .003f;
             // The rock and gravel bands never lose height.
             if ((z / 64 == 1 || z / 64 == 2) && d < -.001f) ++under;
             CHECK(std::isfinite(h) && ground[i].base == start[i].base);
-            for (int k = 0; k < 4; ++k) gravelled += (ground[i].material[k] & 31) == Gravel && ground[i].thickness[k] > .29f && z / 64 != 2;
         }
-    std::printf("  cut %.0f m3 (river %.0f, dug channel %.0f), settled %.0f, in the water %.1f, left %.1f, waiting %.1f, %d columns reached the line, physics %.2f ms per second\n",
-                cut, river, dug, fill, t.water, t.left, t.pending, gravelled, t.flowMs);
-    CHECK(!under && !lockedWrites && gravelled > 500);
+    std::printf("  cut %.0f m3 (river %.0f, dug channel %.0f), settled %.0f, in the water %.1f, left %.1f, waiting %.1f, %d columns reached the depth limit, physics %.2f ms per second\n",
+                cut, river, dug, fill, t.water, t.left, t.pending, deepest, t.flowMs);
+    CHECK(!under && !lockedWrites && deepest > 500);
     CHECK(std::abs(total(ground, Rock) - total(start, Rock)) < .01);
     CHECK(total(ground, Gravel) >= total(start, Gravel) - .01);
+    for (int z = 0; z < N; ++z)  // Only moraine leaves gravel behind.
+        for (int x = 0; x < N; ++x)
+            if (const auto i = at(z, x); !total({start[i]}, Moraine)) CHECK(total({ground[i]}, Gravel) < total({start[i]}, Gravel) + 1e-6);
     CHECK(std::abs((cut - fill) - (t.cut - t.fill)) < .05);
     // Every cubic meter cut is in a deposit, in the water, or off the map, give or take changes still waiting.
     CHECK(std::abs(cut - fill - t.water - t.left) < t.pending + stale * cut + .5);
@@ -1007,13 +1013,13 @@ void hosting(Water& water, const std::vector<Cell>& first) {
 void fastest(Water& water, const std::vector<Cell>& first) {
     values["speed"] = "10000";
     begin();
-    CHECK(session->speed == 10000);
+    CHECK(session->speed == 10000 && session->live().limit == 3);
     // Two seconds of time lapse can change a 200 m reach of a 20 m channel
     // (64,000 columns). Avoid forcing whole blocks to wait for the next solve.
     CHECK(session->columnsPerSecond() * defaults().tick >= 64000);
     const auto played = run(water, 180);
     inspect(first, played.t, 10. / 180);
-    CHECK(played.t.cut > 1000 && played.t.water < .05 * played.t.cut);
+    CHECK(played.t.cut > 400 && played.t.water < .05 * played.t.cut);
     int worst = 0;
     const auto t = unload(worst);
     settled(first, t);
@@ -1450,6 +1456,18 @@ void untilRunning() {
     turn();
 }
 int busiest = 0;  // Most columns written in a second.
+// Columns at the map's edge or within 4 m of a spring that the river cut into the original ground.
+int undermined(const std::vector<Cell>& first) {
+    int count = 0;
+    for (int z = 0; z < N; ++z)
+        for (int x = 0; x < N; ++x) {
+            bool kept = z < 4 || x < 4 || z >= N - 4 || x >= N - 4;
+            for (const auto& o : outlets) kept |= (z - o.z + Z0) * (z - o.z + Z0) + (x - o.x + X0) * (x - o.x + X0) <= 256;
+            const float h = ground[at(z, x)].height();
+            count += kept && h < first[at(z, x)].height() - .001f && h < untouched[at(z, x)].height() - .001f;
+        }
+    return count;
+}
 // Play at up to about twice the normal speed until `ready`. The measurement of the springs' sand runs between the river's
 // updates, so `share` leaves it the time that it has in play. That can take almost a minute.
 template <class Ready> void play(Water& water, Ready ready, bool share = true) {
@@ -1573,7 +1591,7 @@ void timeLapse(Water& water, const std::vector<Cell>& first) {
     const double balance = t.cut - t.fill - t.left - t.water - t.balance;
     std::printf("  cut %.1f m3, settled %.1f, left %.1f, the springs brought %.1f, not written %.2f, balance %.3f, off in %d s\n",
                 cut, fill, t.left, t.returned, t.pending, balance, unloadSeconds);
-    CHECK(cut > 100 && fill > 1 && t.returned > 0 && !under && !lockedWrites);
+    CHECK(cut > 100 && fill > 1 && t.returned > 0 && !under && !lockedWrites && !undermined(first));
     CHECK(std::abs((cut - fill) - (t.cut - t.fill)) < .05);
     CHECK(std::abs(balance) < .002 * t.cut + .05);
     CHECK(t.water < .01 && t.pending < std::max(1., .02 * cut));
@@ -1601,6 +1619,68 @@ void timeLapse(Water& water, const std::vector<Cell>& first) {
     play(water, [] { return session->measuringSand.load(); });
     outlets = springs, table(0x244C0, outlets);
     play(water, [] { return !session->measuringSand; });
+
+    // The river of the time lapse is far ahead of the game's own water. When a player opens the springs, the flood digs only
+    // near the water that the player sees. Here the game's water never rises.
+    const auto was = ground;
+    for (auto& o : outlets) o.rate *= 40;
+    table(0x244C0, outlets);
+    std::vector<uint8_t> seen(size_t(N / 32) * (N / 32), 0);
+    const double from = session->riverDays;
+    play(water, [&] {
+        for (int z = 0; z < N; ++z)
+            for (int x = 0; x < N; ++x)
+                if (depth[at(z, x)] > 0)
+                    for (int r = std::max(0, z / 32 - 1); r <= std::min(N / 32 - 1, z / 32 + 1); ++r)
+                        for (int c = std::max(0, x / 32 - 1); c <= std::min(N / 32 - 1, x / 32 + 1); ++c) seen[size_t(r) * (N / 32) + c] = 1;
+        return session->riverDays > from + .05;
+    });
+    int changed = 0, early = 0;
+    for (int z = 0; z < N; ++z)
+        for (int x = 0; x < N; ++x)
+            if (std::abs(ground[at(z, x)].height() - was[at(z, x)].height()) > .02f) ++(seen[size_t(z / 32) * (N / 32) + x / 32] ? changed : early);
+    std::printf("  a flood changed %d columns near the game's water and %d elsewhere\n", changed, early);
+    CHECK(changed > 1000 && early == 0);
+    outlets = springs, table(0x244C0, outlets);
+    leaving(site);
+}
+// The time lapse on the game's own 25 cm columns.
+void fineLapse(Water& water, const std::vector<Cell>& first) {
+    values["speed"] = "5000", values["gpu budget"] = "100", values["fine time lapse"] = "1";
+    begin();
+    renderBudget.percent = 100;
+    turn();
+    CHECK(session->lapse && session->backend == 3 && session->live().native && session->recycle);
+    CHECK(logged("time lapse on CUDA at 25 cm"));
+    play(water, [] { return session->riverDays >= .3; }, false);
+    CHECK(session->bedSpeed == 10);
+    std::printf("  river day %.2f, %.0f times real time, at most %d columns a second\n", session->riverDays.load(), session->pacedSpeed.load(), busiest);
+    int worst = 0;
+    const auto t = unload(worst);
+    double cut = 0, fill = 0;
+    int under = 0;
+    for (size_t i = 0; i < ground.size(); ++i) {
+        const float h = ground[i].height(), d = h - first[i].height();
+        (d < 0 ? cut : fill) += std::abs(d) / 16;
+        const int band = int(i / N) / 64;
+        under += d < -.001f && (h < std::max(untouched[i].height() - 10, ground[i].base + .3f) - .003f || band == 1 || band == 2);
+        CHECK(std::isfinite(h) && ground[i].base == first[i].base);
+    }
+    const double balance = t.cut - t.fill - t.left - t.water - t.balance;
+    std::printf("  cut %.1f m3, settled %.1f, left %.1f, the springs brought %.1f, not written %.2f, balance %.3f, off in %d s\n",
+                cut, fill, t.left, t.returned, t.pending, balance, unloadSeconds);
+    CHECK(cut > 100 && fill > 1 && !under && !lockedWrites && !undermined(first));
+    CHECK(std::abs((cut - fill) - (t.cut - t.fill)) < .05);
+    CHECK(std::abs(balance) < .002 * t.cut + .05 && t.water < .01 && t.pending < std::max(1., .02 * cut));
+    CHECK(std::abs(t.held - t.left) < .002 * t.cut + .05);
+    // The same soil waits for a river on the other grid.
+    values["fine time lapse"] = "0";
+    begin();
+    CHECK(session->lapse && !session->live().native);
+    double waits = 0;
+    for (const auto& e : visitSoil.entries) waits += e.sand + e.mud;
+    std::printf("  the ground lost %.1f m3, and %.1f waits for the 1 m grid\n", missing(first, ground), waits);
+    CHECK(std::abs(waits - missing(first, ground)) < .002 * cut + .2);
     leaving(site);
 }
 // A map that nobody has changed, and solvers that fail.
@@ -1685,7 +1765,7 @@ int main(int count, char** words) {
         bool good = true;
         std::vector<FILE*> runs;
 #ifdef RAK_EROSION_CUDA
-        for (const char* mode : {"lapse", "trouble"}) runs.push_back(start(mode));
+        for (const char* mode : {"lapse", "fine", "trouble"}) runs.push_back(start(mode));
 #else
         // These fixtures wait for low-priority builders. Running the simulations
         // alongside them would starve the builders.
@@ -1704,6 +1784,7 @@ int main(int count, char** words) {
     else if (mode == "native") std::puts("native shutdown");
     else if (mode == "packet") std::puts("co-op final send");
     else if (mode == "lapse") std::puts("Time lapse in the mod");
+    else if (mode == "fine") std::puts("Time lapse at 25 cm");
     else if (mode == "trouble") std::puts("Time lapse with failures");
     else std::printf("%s, %d minutes\n", mode.c_str(), mode == "fastest" || mode == "refused" ? 3 : mode == "edge" || mode == "recycle" ? 5 : 20);
     static MLApi a;
@@ -1736,6 +1817,7 @@ int main(int count, char** words) {
     else if (mode == "diagnostic") diagnostic(first);
 #ifdef RAK_EROSION_CUDA
     else if (mode == "lapse") timeLapse(*water, first);
+    else if (mode == "fine") fineLapse(*water, first);
     else if (mode == "trouble") lapseTrouble(*water);
 #endif
     else if (mode == "solo") solo(*water, first);

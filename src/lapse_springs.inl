@@ -66,7 +66,7 @@ __global__ void joinCells(View v, const int* roots, int* hooks) {
         if (a != b) atomicMin(&hooks[a > b ? a : b], a < b ? a : b);
     }
 }
-// The river over the part of its course where the current moves sand: its discharge, and the sand in it.
+// The river over the part of its course where the current moves soil: its discharge, and the soil in it.
 __global__ void courseCells(View v, const int* rows, Course* sums) {
     EACH;
     const float h = v(FULL, i);
@@ -96,12 +96,12 @@ FLOW void sumPools(const View& v) {
         pool.net = pool.out = pool.cells = 0;
     }
 }
-// Water enters with the sand that its river picked up before the map, as a share of the discharge.
+// Water enters with the soil that its river picked up before the map, as a share of the discharge.
 CELLS(upstreamCells) {
     const int k = int(v(SID, i)), pool = poolOf(v, i);
     if (k < 0) return;
     const float water = pool < 0 ? v(SRC, i) * v.q.tick : fmaxf(0.f, v(GIVEN, i)) * v.t.pools[pool].gives;
-    const float sand = fminf(water * v.t.shares[k], fmaxf(0.f, dense * v(FULL, i) - v(S, i) - v(M, i)));  // A thin film has no room for more.
+    const float sand = fminf(water * v.t.shares[k], fmaxf(0.f, dense * v(FULL, i) - v(S, i)));  // A thin film has no room for more.
     v(S, i) += sand;
     atomicAdd(&v.t.fed[k].sand, double(sand)), atomicAdd(&v.t.fed[k].water, double(water));
 }

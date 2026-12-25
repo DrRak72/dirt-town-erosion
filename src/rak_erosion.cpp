@@ -34,6 +34,7 @@ void readSettings() {
     if (!session) return;
     session->speed = float(prefs::number(api, modId, "speed", 100, 1, 10000));
     session->recycle = prefs::flag(api, modId, "recycle", true);
+    session->limitDepth(float(prefs::number(api, modId, "depth limit", 3, 0, 10)));
     riverClock = prefs::flag(api, modId, "river clock", true);
     renderBudget.limit(int(prefs::number(api, modId, "gpu budget", FrameBudget::defaultCap, FrameBudget::minimum, 100)));
     session->gpuPercent = renderBudget.percent;
@@ -108,12 +109,13 @@ void stop(const char* why) {
 
 // The solvers, best first. A run starts with the first one that the build and the settings allow. If the graphics card
 // can't run it, the next one takes over.
-enum class Solver { TimeLapse, Fine, Coarse };
+enum class Solver { FineTimeLapse, TimeLapse, Fine, Coarse };
 Solver choose(Solver from) {
 #ifdef RAK_EROSION_GPU
     if (from == Solver::Coarse || !prefs::flag(api, modId, "gpu", true)) return Solver::Coarse;
 #ifdef RAK_EROSION_CUDA
-    if (from == Solver::TimeLapse && prefs::flag(api, modId, "time lapse", true)) return Solver::TimeLapse;
+    if (from <= Solver::TimeLapse && prefs::flag(api, modId, "time lapse", true))
+        return from == Solver::FineTimeLapse && prefs::flag(api, modId, "fine time lapse", false) ? from : Solver::TimeLapse;
 #endif
     return Solver::Fine;
 #else
@@ -122,7 +124,7 @@ Solver choose(Solver from) {
 #endif
 }
 
-void start(uintptr_t site, int player, bool solverOnly, Solver from = Solver::TimeLapse) {
+void start(uintptr_t site, int player, bool solverOnly, Solver from = Solver::FineTimeLapse) {
     Recipe recipe;
     if (!readRecipe(site, recipe)) {
         on = false;
@@ -132,8 +134,9 @@ void start(uintptr_t site, int player, bool solverOnly, Solver from = Solver::Ti
              recipe.ponds.size(), recipe.openEdge ? "open" : "closed", player);
     try {
         const Solver solver = choose(from);
-        session = std::make_unique<Session>(site, player, engine, recipe, savedFolder(), visitSoil, solver == Solver::Fine,
-                                            int(prefs::number(api, modId, "builders", 0, 0, 8)), solverOnly, solver == Solver::TimeLapse);
+        session = std::make_unique<Session>(site, player, engine, recipe, savedFolder(), visitSoil,
+                                            solver == Solver::Fine || solver == Solver::FineTimeLapse,
+                                            int(prefs::number(api, modId, "builders", 0, 0, 8)), solverOnly, solver <= Solver::TimeLapse);
         api->Log(modId, "Original ground: %d builders, %d blocks.", session->builderCount(), session->blockCount());
     } catch (...) {
         session.reset();
@@ -259,7 +262,7 @@ void report() {
         if (stage == Stage::Running) {
             nextLog = now + 30000;
             say(s.solverOnly ? "Solver only. Terrain changes are disabled."
-                : s.backend == 3 ? "Erosion is running as a time lapse on CUDA at 1 m."
+                : s.backend == 3 ? s.live().native ? "Erosion is running as a time lapse on CUDA at 25 cm." : "Erosion is running as a time lapse on CUDA at 1 m."
                 : s.backend == 1 ? "Erosion is running on CUDA at 25 cm."
                 : s.backend == 2 ? "Erosion is running on DirectCompute at 25 cm." : "Erosion is running on the CPU.");
         }
@@ -408,12 +411,13 @@ void tick(uintptr_t site) {
     const auto now = GetTickCount64();
     if (now >= nextRead) readSettings(), nextRead = now + 500;
     if (session->backend == -1) {
-        const bool solverOnly = session->solverOnly, lapse = session->lapse;
+        const bool solverOnly = session->solverOnly, lapse = session->lapse, fine = lapse && session->live().native;
         api->Log(modId, "%s unavailable. %s", lapse ? "Time lapse" : "GPU", session->deviceError.c_str());
         stop("GPU unavailable");
         if (!on) return say("Erosion off. The GPU stopped before the mod finished writing.");
-        start(site, player, solverOnly, lapse ? Solver::Fine : Solver::Coarse);
-        if (session) say(lapse ? "The time lapse can't run on this GPU. Erosion will use the regular solver."
+        start(site, player, solverOnly, fine ? Solver::TimeLapse : lapse ? Solver::Fine : Solver::Coarse);
+        if (session) say(fine ? "The time lapse can't run at 25 cm here. Erosion will use 1 m."
+                         : lapse ? "The time lapse can't run on this GPU. Erosion will use the regular solver."
                                : "GPU unavailable. Erosion will use the CPU at 1 m.");
         return;
     }

@@ -9,7 +9,7 @@ namespace {
 std::atomic<int> failures{};
 #define CHECK(x) do { if (!(x)) { ++failures; std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x); } } while (0)
 
-constexpr float deep = 10;  // Depth of the gravel line under the original ground, in meters.
+constexpr float deep = 10;  // The deepest cut under the original ground, in meters.
 
 // Straight channels side by side, `lane` cells wide. Each falls 1.2% to an open edge, with dry banks between them.
 struct Rivers : World {
@@ -82,10 +82,10 @@ struct Rivers : World {
     }
 };
 
-// Share of the flowing bed at the gravel line, and the thickest deposit in meters. Leave out the last 40 m. The river
+// Share of the flowing bed at the deepest cut, and the thickest deposit in meters. Leave out the last 40 m. The river
 // drops off the map there, and the fall digs its own pool.
 struct Shape {
-    double gravel{}, highest{};
+    double lowest{}, highest{};
 };
 Shape shape(const Rivers& w) {
     Shape out;
@@ -96,11 +96,11 @@ Shape shape(const Rivers& w) {
         out.highest = std::max(out.highest, change);
         if (w.f[H][i] > .05f && w.f[TE][i] > 3.3f) ++flowing, bare += change < .1 - deep;
     });
-    out.gravel = double(bare) / std::max(1, flowing);
+    out.lowest = double(bare) / std::max(1, flowing);
     return out;
 }
 
-// Clean springs cut the river down to gravel. With the soil returned, the same river keeps its bed.
+// Clean springs cut the river down as far as it can go. With the soil returned, the same river keeps its bed.
 void steady() {
     Rivers clean(200, 1), fed(200, 1);
     clean.feeding = false;
@@ -113,11 +113,11 @@ void steady() {
     const double middle = fed.lost();
     fed.run(1200);
     const auto c = shape(fed);
-    std::printf("  after 40 minutes, gravel shows on %.0f%% of a clean river and %.0f%% of a fed one. Lost %.0f and %.0f m3\n",
-                a.gravel * 100, b.gravel * 100, clean.lost(), middle);
+    std::printf("  after 40 minutes, %.0f%% of a clean river and %.0f%% of a fed one can't get deeper. Lost %.0f and %.0f m3\n",
+                a.lowest * 100, b.lowest * 100, clean.lost(), middle);
     std::printf("  after 60 minutes, the fed river lost %.0f m3, returned %.0f, holds %.0f, thickest deposit %.2f m\n", fed.lost(),
                 fed.recycler.returned, fed.recycler.waiting(), c.highest);
-    CHECK(a.gravel > .5 && b.gravel < .05 && c.gravel < .05);
+    CHECK(a.lowest > .5 && b.lowest < .05 && c.lowest < .05);
     CHECK(clean.recycler.returned == 0 && fed.recycler.returned > fed.lost());
     CHECK(fed.lost() < .5 * clean.lost() && middle < .5 * clean.lost());
     CHECK(c.highest < 1);
@@ -159,7 +159,7 @@ Reaches reaches(float depth, float risen, bool lake) {
 }
 
 // Soil that the steep water takes on settles on the level ground. Once that ground has risen, load no more than its water
-// can carry. A lake can fill up to its original water level, and a bed close to the gravel line gets its soil anyway.
+// can carry. A lake can fill up to its original water level, and a bed close to the deepest cut gets its soil anyway.
 void builtUp() {
     const auto even = reaches(fullLoad, 0, false), risen = reaches(fullLoad, 2, false);
     const auto lake = reaches(fullLoad, 2, true), deepest = reaches(2 * fullLoad, 2, false);

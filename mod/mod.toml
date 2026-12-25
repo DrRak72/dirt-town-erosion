@@ -30,7 +30,21 @@ help = "Use the graphics card. Turn this off for 1 m flow on the CPU. Applies th
 [[setting]]
 name = "time lapse"
 default = "1"
-help = "On NVIDIA cards, compute both the water and the bed on the card at 1 m. This makes `speed` a true time scale. Turn it off for the 25 cm solver, which only speeds up the bed. Applies the next time erosion starts."
+help = "On NVIDIA cards, compute both the water and the bed on the card. This makes `speed` a true time scale. Turn it off for the 25 cm solver, which only speeds up the bed. Applies the next time erosion starts."
+
+[[setting]]
+name = "fine time lapse"
+default = "0"
+help = "Run the time lapse on the map's own 25 cm columns instead of 1 m cells. Banks and bars get finer, but the river ages many times more slowly, and it needs about 3 GB more memory. Applies the next time erosion starts."
+
+[[setting]]
+name = "depth limit"
+default = "3"
+control = "number"
+min = 0
+max = 10
+step = 1
+help = "How many meters under the original ground the rivers stop digging, as if they reached bedrock. Set it to 0 for no limit. Applies right away."
 
 [[setting]]
 name = "river clock"
@@ -40,7 +54,7 @@ help = "Show the river's age and speed on screen while a time lapse runs. Applie
 [[setting]]
 name = "recycle"
 default = "1"
-help = "Let the springs bring back the soil that the river carries off the map. In a time lapse, they also bring as much as the river itself holds on the original map. Turn this off for clean springs, which cut the riverbed down to gravel over time. Applies right away."
+help = "Let the springs bring back the soil that the river carries off the map. In a time lapse, they also bring as much as the river itself holds on the original map. Turn this off for clean springs, which wear the riverbed down as far as it can go. Applies right away."
 
 [[setting]]
 name = "gpu budget"

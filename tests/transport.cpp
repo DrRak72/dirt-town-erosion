@@ -326,7 +326,7 @@ void weir() {
 
 void gravelBar() {
     // Sediment can settle next to a scouring channel. Smoothing a cut
-    // into that deposit must preserve the gravel floor under it.
+    // into that deposit must preserve the floor under it.
     for (int dx : {-1, 1}) for (bool fromNeighbor : {false, true}) {
         Channel w;
         const int bar = w.at(7, 7), stream = bar + dx;

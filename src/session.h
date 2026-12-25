@@ -127,6 +127,7 @@ class Session {
         link.limited = who > 0;
         ground.native = native;
         if (!ground.open(site, engine.ground) || !ground.materials.read(site)) throw 1;
+        ground.materials.natural = lapse;
         const auto& g = ground.surface.grid;
         original.assign(size_t(g.w) * g.h, 0);
         const size_t columns = size_t(g.w) * g.h;
@@ -233,6 +234,10 @@ class Session {
         return true;
     }
 
+    // How far under the original ground cuts stop, or 0 for no limit. Call it from the thread that calls `step`.
+    void limitDepth(float meters) {
+        if (ground.limit != meters) ground.limit = meters, std::fill(look.begin(), look.end(), 0);  // Survey the ground again.
+    }
     // Compare the rebuilt original ground with the live ground. Useful on an untouched map.
     void compare(double& same, double& median, double& largest) const {
         std::vector<float> d;
@@ -304,7 +309,7 @@ class Session {
     SRWLOCK gate = SRWLOCK_INIT;
     Totals totals{};                 // Guarded by `gate`.
     std::string notice;              // Guarded by `gate`.
-    double dug = 0, wrote = 0;       // Soil that players and the mod moved, in cubic meters at 1 m cells. Physics thread only.
+    double dug = 0, wrote = 0;       // Soil that players and the mod moved, in cubic meters. Physics thread only.
     double raised = 0, lowered = 0;  // The same for every change that the mod didn't write.
     SedimentBudget sediment;         // Physics thread only.
     Recycler recycler;               // Physics thread only.
@@ -350,6 +355,9 @@ class Session {
         if (outletVersion && now.size() == outlets.size() && (!n || !std::memcmp(now.data(), outlets.data(), n * sizeof(Outlet)))) return;
         outlets = std::move(now);
         ++outletVersion;
+        std::vector<Outlet> springs;
+        for (const auto& o : outlets) if (o.rate > 0 || o.level > drainLevel) springs.push_back(o);
+        ground.keep(springs), std::fill(look.begin(), look.end(), 0);
     }
     // Cover the whole depth map every two seconds.
     void watchWater(double seconds) {
@@ -366,6 +374,12 @@ class Session {
         depthRow = 0;
         ++depthPasses;
         activeList.clear();
+        // A time lapse can reach ground that the game's water hasn't reached yet.
+        std::vector<uint8_t> also;
+        if (lapse) {
+            Lock lock(gate);
+            also = flowing;
+        }
         // Grow one halo only around wet blocks. A full native survey has
         // sixteen times as many blocks as the coarse grid.
         if (ground.native) {
@@ -378,17 +392,12 @@ class Session {
                         active[size_t(dz) * blocksX + dx] |= 2;
             }
             for (int b = 0; b < int(active.size()); ++b) {
+                if (!also.empty() && also[b]) active[b] |= 2;
                 if (active[b] == 2) queue(b);
                 active[b] >>= 1;
                 if (active[b]) activeList.push_back(b);
             }
             return;
-        }
-        // A time lapse can reach ground that the game's water hasn't reached yet.
-        std::vector<uint8_t> also;
-        if (lapse) {
-            Lock lock(gate);
-            also = flowing;
         }
         for (int b = 0; b < int(wet.size()); ++b) {
             const int z = b / blocksX, x = b % blocksX;
@@ -766,6 +775,7 @@ class Session {
         // A useful pass places at least one sixteenth of a 12 cm lift in one column.
         // A 1 m cell reports the mean height across 16 columns.
         const float useful = Relief::lift / (Relief::lastPasses * (ground.native ? 1 : 16));
+        const double area = double(frame.dx) * frame.dx;
         for (auto& s : batch) {
             // Until a block's answer arrives, other readings of it can show half of the change.
             if (s.wrote) busy[s.block] = 0, answered = true;
@@ -776,9 +786,9 @@ class Session {
                 Spot& p = s.spot[k];
                 if (p.z < offMap && w.f[Z][i] < offMap) {
                     const float other = p.z - w.f[Z][i] - s.made[k];
-                    (other > 0 ? raised : lowered) += std::abs(other);
-                    if (std::abs(other) > .3f) dug += std::abs(other);  // Loose soil that settles by itself mostly moves less.
-                    wrote += std::abs(s.made[k]);
+                    (other > 0 ? raised : lowered) += std::abs(other) * area;
+                    if (std::abs(other) > .3f) dug += std::abs(other) * area;  // Loose soil that settles by itself mostly moves less.
+                    wrote += std::abs(s.made[k]) * area;
                 }
                 w.f[Z][i] = p.z;
                 if (s.detail && !p.portions.empty()) w.portions[i] = std::move(p.portions);
@@ -843,6 +853,19 @@ class Session {
         for (int r = 0; r < frame.rows; ++r)
             w.observe(w.at(r, 0), reading, size_t(r) * frame.cols, frame.cols);
         return true;
+    }
+    // The time lapse runs far ahead of the game's own water, so a flood would dig where players don't see it yet. Mark the
+    // blocks within 8 m of the game's water.
+    void reach(const World& w, std::vector<uint8_t>& reached) const {
+        reached.resize(w.live.size());
+        const int beside = ground.native ? 4 : 1;
+        for (int b = 0; b < int(reached.size()); ++b) {
+            bool water = false;
+            for (int k = 0, i = w.at(b / w.bc * 8, b % w.bc * 8); k < 64 && !water; ++k) water = w.f[SEEN][i + k / 8 * w.stride + k % 8] > .002f;
+            if (!water) continue;
+            for (int y = std::max(0, b / w.bc - beside); y <= std::min(w.br - 1, b / w.bc + beside); ++y)
+                for (int x = std::max(0, b % w.bc - beside); x <= std::min(w.bc - 1, b % w.bc + beside); ++x) reached[size_t(y) * w.bc + x] = 1;
+        }
     }
     void connect(World& w) {
         std::memset(w.f[SRC], 0, w.size() * 4);
@@ -976,7 +999,7 @@ class Session {
     // The sand that each spring brings depends on the map and on the speed of the bed. Measure it once for each, and keep
     // it in a small file.
     struct SupplyHeader {
-        char tag[8]{'S', 'U', 'P', 'P', 'L', 'Y', '0', '3'};
+        char tag[8]{'S', 'U', 'P', 'P', 'L', 'Y', '0', '5'};
         uint64_t key{};
         int springs{};
         float bed{};
@@ -986,6 +1009,7 @@ class Session {
         uint64_t key = groundKey;
         for (int k : {SRC, LEVEL})
             for (int r = 0; r < frame.rows; ++r) fnv(key, &map.f[k][map.at(r, 0)], frame.cols * sizeof(float));
+        fnv(key, &ground.limit, sizeof ground.limit);
         head.key = key, head.bed = bed;
         return head;
     }
@@ -1018,30 +1042,33 @@ class Session {
         bytes.insert(bytes.end(), reinterpret_cast<const uint8_t*>(springs.data()), reinterpret_cast<const uint8_t*>(springs.data() + springs.size()));
         keep(folder, supplyPath(head), bytes);
     }
-    // `loadSoil` and `saveSoil` for a time lapse. Its springs bring only sand, so the mixture doesn't matter there.
+    // `loadSoil` and `saveSoil` for a time lapse. Its water carries one kind of soil, so the mixture doesn't matter there.
     void loadSoil(const World& w, Lapse& river) {
         if (waiting.key != groundKey) recall(w);
         if (waiting.key != groundKey) return;
         const double area = double(frame.dx) * frame.dx;
+        const int per = ground.native ? 1 : 4;
         for (const auto& e : waiting.entries) {
             const bool placed = e.x >= 0 && e.z >= 0 && e.x < width && e.z < height;
-            river.owe((e.sand + e.mud) / area, placed ? w.at(e.z / 4, e.x / 4) : -1);
+            river.owe((e.sand + e.mud) / area, placed ? w.at(e.z / per, e.x / per) : -1);
         }
     }
     void saveSoil(const World& w, const Lapse& river) {
         count(w);
         const auto t = report();
         const double area = double(frame.dx) * frame.dx, extra = t.water + t.balance;
+        const int per = ground.native ? 1 : 4;
         std::vector<SoilEntry> entries;
         river.eachAccount([&](int cell, double soil) {
             const double all = soil * area + (cell < 0 ? extra : 0), sand = .25 * all;
-            entries.push_back({cell < 0 ? -1 : (cell % w.stride - 8) * 4, cell < 0 ? -1 : (cell / w.stride - 1) * 4, sand, all - sand});
+            entries.push_back({cell < 0 ? -1 : (cell % w.stride - 8) * per, cell < 0 ? -1 : (cell / w.stride - 1) * per, sand, all - sand});
         });
         waiting = {groundKey, std::move(entries)};
     }
     // Put the map's own ground back into a copy of the world. Returns how far the wet ground has moved from it on average.
     double restore(World& map) const {
-        const auto was = originalCells(frame);
+        const auto means = ground.native ? std::vector<float>{} : originalCells(frame);
+        const auto& was = ground.native ? original : means;
         double moved = 0;
         size_t cells = 0;
         for (int r = 0; r < frame.rows; ++r)
@@ -1054,6 +1081,7 @@ class Session {
                 map.f[H][i] = std::max(0.f, map.f[H][i] + change);
                 map.f[Z][i] = z, map.f[ZMIN][i] = std::min(map.f[ZMIN][i], z);
                 map.f[DEP][i] = map.f[DEPS][i] = map.f[LAG][i] = 0;
+                if (ground.materials.natural && map.f[K][i] > 0 && map.f[SAND][i] < .5f) map.f[K][i] = std::min(map.f[K][i], naturalRate(map.f[TC][i]));
             }
         map.prime();
         return cells ? moved / cells : 0;
@@ -1131,6 +1159,11 @@ class Session {
         connect(w);
         w.prime();
 
+        {
+            const auto means = ground.native ? std::vector<float>{} : originalCells(frame);
+            const auto& was = ground.native ? original : means;
+            for (int r = 0; r < frame.rows; ++r) std::memcpy(&w.f[FIRST][w.at(r, 0)], &was[size_t(r) * frame.cols], frame.cols * sizeof(float));
+        }
         // An untouched map can measure its springs as it goes. On a worn one, or once a player digs, measure on the map as it was.
         const auto before = copyMap(w);
         std::unique_ptr<World> young;  // The river on an untouched map when it began to measure, with soil that erodes at real speed.
@@ -1139,7 +1172,7 @@ class Session {
         const bool worn = restore(*before) > .1;
         dug = wrote = raised = lowered = 0;
         bool follows = !worn;  // The river started on the original map with these springs, so its own sand counts.
-        Split split = Split::of(speed);
+        Split split = Split::of(speed, frame.dx);
         float bed = worn ? split.bed() : split.early(0);
         const auto soil = [&](float ratio) {
             for (size_t i = 0; i < w.size(); ++i) w.f[K][i] *= ratio;
@@ -1262,9 +1295,12 @@ class Session {
             }
             if (stage == Stage::Unloading) stage = Stage::Running;  // Switched on again before the soil was all written.
             const auto from = std::chrono::steady_clock::now();
-            copyWater(w);
-            if (const int v = outletVersion; v != plumbed) {
-                plumbed = v, connect(w), river.connect();
+            const bool news = copyWater(w);
+            const int plumbing = outletVersion;
+            if (plumbing != plumbed) river.reached.clear();  // The water changes course or level, and what it left behind can wait.
+            if (news || river.reached.empty()) reach(w, river.reached);
+            if (plumbing != plumbed) {
+                plumbed = plumbing, connect(w), river.connect();
                 // Other springs bring other sand. Until a new measurement is ready, each one keeps its share.
                 for (int k : {SRC, LEVEL}) std::memcpy(before->f[k], w.f[k], w.size() * 4);
                 trial.reset(), young.reset(), then.clear(), supplies.clear();
@@ -1276,7 +1312,7 @@ class Session {
             if (follows && dug > 20 + .05 * wrote) follows = false, learned = 0, sampling = false;
 
             // Change the speed of the bed once the springs' sand at that speed is known.
-            split = Split::of(speed);
+            split = Split::of(speed, frame.dx);
             const bool early = !worn && days < Split::days;
             const float want = early ? split.early(days) : split.bed();
             if (want != bed && (early || known(want).ready || !recycle)) {
@@ -1725,7 +1761,7 @@ class Session {
             for (int k = 0; k < 64; ++k) {
                 const int i = corner + k / 8 * w.stride + k % 8;
                 const float acc = w.f[ACC][i];
-                // Also finish a cut that is too small for a normal step but reaches the gravel line.
+                // Also finish a cut that is too small for a normal step but reaches the depth limit.
                 const bool last = acc < -.003f && w.bed(i) - w.f[ZMIN][i] < .003f;
                 if ((std::abs(acc) < p.step / 2 && !last) || !w.accepts(i, acc)) continue;
                 if (!acc) continue;

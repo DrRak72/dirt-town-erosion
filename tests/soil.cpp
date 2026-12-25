@@ -200,6 +200,19 @@ int main() {
         CHECK(near(look(c, m, 90, 102, true).threshold, look(c, m, 90, 102).threshold));
         for (int id : {Gravel, Rock, Ore}) CHECK(look(column({{Dirt, 2}, {id, .05f}}), m, 90, 103, true).rate == 0);
     }
+    // In a time lapse, ground that nobody has moved is as tough as a natural streambed, packed or not. Soil on top of it is
+    // as loose as before, and so is sand.
+    {
+        auto tough = m;
+        tough.natural = true;
+        Cell c = column({{Rock, 1}, {Dirt, 1}}), sand = column({{Rock, 1}, {Sand, 1}}), clay = column({{Rock, 1}, {Clay, 1}});
+        for (bool river : {false, true}) {
+            CHECK(near(look(c, tough, 90, 102, river).rate, 1e-7f / std::sqrt(3.3f), 1e-10f));
+            CHECK(near(look(clay, tough, 90, 102, river).rate, 1e-7f / 4, 1e-10f));
+            CHECK(look(sand, tough, 90, 102, river).rate == look(sand, m, 90, 102, river).rate);
+        }
+        CHECK(look(c, tough, 90, 101.5f).rate == look(c, m, 90, 101.5f).rate && look(c, tough, 90).rate == look(c, m, 90).rate);
+    }
     // Water can't move a surface that stays, and the column is unchanged.
     for (int id : {Gravel, Rock, Ore, Snow}) {
         Cell c = column({{Dirt, 2}, {id, .05f}}), was = c;
@@ -270,22 +283,22 @@ int main() {
         rich.add(4, "unknown", false, false, 1, NAN, 10);
         for (int id : {2, 3, 4}) CHECK(rich.kind(id) == Kind::Stays);
     }
-    // The gravel bed replaces only soil. Ore under the line keeps every centimeter.
+    // A cut never changes the ground under it, and never makes gravel. Ore under the limit keeps every centimeter.
     {
         Cell c = column({{Ore, 1}, {Dirt, .5f}});
         CHECK(near(cut(c, m, 100.5f, 5), .5f) && near(total(c, Ore), 1) && !total(c, Gravel) && !total(c, Dirt));
         Cell d = column({{Ore, 1}, {Dirt, .2f}});
         CHECK(near(cut(d, m, 101, 5), .2f) && near(total(d, Ore), 1) && !total(d, Gravel));
         Cell e = column({{Ore, 1}, {Dirt, .4f}});
-        CHECK(near(cut(e, m, 101.1f, 5), .3f) && near(total(e, Ore), 1) && near(total(e, Gravel), .1f) && !total(e, Dirt));
+        CHECK(near(cut(e, m, 101.1f, 5), .3f) && near(total(e, Ore), 1) && near(total(e, Dirt), .1f) && !total(e, Gravel));
         Cell f = column({{Ore, 1}, {Dirt, .8f}});
-        CHECK(near(cut(f, m, 101.3f, 5), .5f) && near(total(f, Ore), 1) && near(total(f, Gravel), .3f) && !total(f, Dirt));
+        CHECK(near(cut(f, m, 101.3f, 5), .5f) && near(total(f, Ore), 1) && near(total(f, Dirt), .3f) && !total(f, Gravel));
     }
-    // The gravel line stops a cut and leaves 30 cm of gravel at the same height.
+    // The depth limit stops a cut and leaves the map's own soil there.
     {
         Cell c = column({{Dirt, 3}});
-        CHECK(near(cut(c, m, 102, 5), 1) && near(c.height(), 102) && near(total(c, Gravel), .3f) && near(total(c, Dirt), 1.7f));
-        CHECK(look(c, m, 102).rate == 0);
+        CHECK(near(cut(c, m, 102, 5), 1) && near(c.height(), 102) && !total(c, Gravel) && near(total(c, Dirt), 2));
+        CHECK(look(c, m, 102).room < 1e-3f && cut(c, m, 102, 1) == 0);
         Cell d = column({{Dirt, 3}});
         Materials bare = m;
         bare.gravel = -1;
@@ -293,14 +306,14 @@ int main() {
         // Already under the line: nothing to take.
         CHECK(cut(d, m, 103, 1) == 0);
     }
-    // A thin soil remainder at the floor cannot lower the gravel line.
-    for (const float extra : {0.f, gravelBed}) {
+    // A thin soil remainder at the floor cannot lower the limit.
+    for (const float extra : {0.f, lastSoil}) {
         Cell c = column({{Ore, 1}, {Dirt, 1}});
         const float line = 101 + extra + .0003f;
         CHECK(near(cut(c, m, line, 1), 102 - line, 1e-5f));
         CHECK(near(c.height(), line, 1e-5f) && total(c, Ore) == 1);
     }
-    // A gravel bed at the line of an older version reads as the soil under it, and water can cut it down to today's line.
+    // A gravel bed at the line of an older version reads as the soil under it, and water can cut it down to today's limit.
     // Other gravel stays gravel: at another depth, thinner, thicker, or on ore.
     {
         const auto old = [&](int under, float gravel, float deep) {
@@ -311,7 +324,23 @@ int main() {
         CHECK(old(Dirt, .3f, .3f) && old(Dirt, .3f, 1) && old(Dirt, .2f, .3f) && old(Moraine, .3f, .3f));
         CHECK(!old(Dirt, .3f, 0) && !old(Dirt, .3f, .5f) && !old(Moraine, .15f, .3f) && !old(Dirt, .5f, .3f) && !old(Ore, .3f, .3f));
         Cell c = thaw(column({{Dirt, 2}, {Gravel, .3f}}), m, 102.6f);
-        CHECK(near(cut(c, m, 100 + gravelBed, 5), 2) && near(total(c, Gravel), .3f) && !total(c, Dirt));
+        CHECK(near(cut(c, m, 100 + lastSoil, 5), 2) && near(total(c, Dirt), .3f) && !total(c, Gravel));
+    }
+    // With the depth limit off, a column's base goes down as water cuts, and the surface moves only by the cut. Rock and a
+    // bare base stay.
+    {
+        Cell c = column({{Dirt, 9}, {Topsoil, 1}});
+        const float top = c.height();
+        for (int k = 0; k < 6; ++k) {
+            const Cell was = deepen(c, m);
+            CHECK(near(was.height(), c.height(), 1e-4f) && was.base <= c.height() - cutLimit + 1e-4f);
+            c = was;
+            CHECK(near(cut(c, m, c.base + lastSoil, 5), 5, 1e-4f) && near(c.height(), top - 5 * (k + 1), 1e-3f));
+        }
+        for (const Cell& stays : {column({{Ore, 1}, {Dirt, 1}}), column({})}) {
+            const Cell same = deepen(stays, m);
+            CHECK(!std::memcmp(&same, &stays, sizeof same));
+        }
     }
     // Missing terrain data cannot authorize removing gravel or bypass the floor.
     {
@@ -333,7 +362,7 @@ int main() {
         CHECK(near(w.f[ACC][i], speed > 200 ? .5f : 2) && near(w.f[DEPS][i], w.f[ACC][i] / 4) && near(w.f[ACC][shallow], speed > 200 ? .02f : 1));
         CHECK(std::abs(fell + w.f[OUT_][i] + w.f[OUT_][shallow] - 3) < 1e-5 && w.f[S][i] == 0 && w.f[M][i] == 0);
     }
-    // Full columns stop at the line without the gravel.
+    // Full columns stop at the limit too.
     {
         Cell c = column({{Rock, 1}, {Ore, 1}, {Rock, 1}, {Dirt, 2}});
         CHECK(near(cut(c, m, 104, 5), 1) && near(c.height(), 104) && near(total(c, Dirt), 1) && !total(c, Gravel));
@@ -351,15 +380,14 @@ int main() {
         Cell full = column({{Rock, 1}, {Clay, 1}, {Rock, 1}, {Moraine, 1}});
         CHECK(look(full, m, 90).rate == 0 && cut(full, m, 90, .1f) == 0);
     }
-    // When a cut reaches the gravel line partway through a mix, its own gravel
-    // counts toward the 30 cm bed. The bed stops at an ore seam.
+    // When a cut reaches the limit partway through a mix, only the mix's own gravel shows.
     {
         Cell c = column({{Ore, 1}, {Moraine, 1}});
-        CHECK(near(cut(c, m, 101.9f, 1), .1f) && near(total(c, Gravel), gravelBed));
-        CHECK(total(c, Ore) == 1 && near(total(c, Moraine), .6f));
+        CHECK(near(cut(c, m, 101.9f, 1), .1f) && near(total(c, Gravel), .05f));
+        CHECK(total(c, Ore) == 1 && near(total(c, Moraine), .85f));
         Cell d = column({{Ore, 1}, {Moraine, .2}});
-        CHECK(near(cut(d, m, 101.1f, 1), .1f) && near(total(d, Gravel), .1f));
-        CHECK(total(d, Ore) == 1 && !total(d, Moraine));
+        CHECK(near(cut(d, m, 101.1f, 1), .1f) && near(total(d, Gravel), .05f));
+        CHECK(total(d, Ore) == 1 && near(total(d, Moraine), .05f));
     }
     // Settled soil becomes dirt, merges with dirt, and never hides in a full column of rock.
     {

@@ -12,8 +12,8 @@ using hover::Cell;
 
 inline constexpr float armor = .15f;       // Gravel this thick stops water from cutting a mix.
 inline constexpr float coarse = 1.f / 3;   // Share of a mix that stays behind as gravel.
-inline constexpr float gravelBed = .30f;   // Real gravel placed where a cut reaches the gravel line.
-inline constexpr float gravelDepth = 10;   // The gravel line, in meters under the map's original surface.
+inline constexpr float lastSoil = .30f;    // Meters of ground that a cut leaves over the base of a column.
+inline constexpr float cutLimit = 10;      // Meters under the map's original surface where every cut stops.
 inline constexpr float thin = .0005f;      // Deposit threshold in meters. Existing seams can be thinner.
 inline constexpr float bedDepth = .10f;    // In a river, soil up to this far over the original bed belongs to the bed.
 
@@ -37,6 +37,7 @@ struct Materials {
     int gravel{-1}, fine{-1};
     int sand{-1};  // Settled sand becomes this. Without one, it becomes `fine`.
 
+    bool natural{};  // Ground that still lies where the map put it is as tough as a natural streambed. See `look`.
     Kind kind(int id) const { return soil[id & 31].kind; }
 
     // Keep known rock, mineral and paving materials out of the soil supply
@@ -158,8 +159,8 @@ inline void disturb(Cell& c, float moved) {
     else c.material[2] = uint8_t((c.material[2] & 31) | wear << 5);
 }
 
-// Up to 0.2.4, the gravel line lay 0.3 m under original rivers and 1 m under everything else, and cuts left a gravel bed
-// there. Read such a bed as the soil under it, so that water can wear the bed down to today's line. `ground` is the
+// Up to 0.2.4, cuts stopped 0.3 m under original rivers and 1 m under everything else, and left up to 30 cm of gravel
+// there. Read such a bed as the soil under it, so that water can wear the bed down to today's limit. `ground` is the
 // column's original height.
 inline Cell thaw(Cell c, const Materials& m, float ground) {
     // Only exposed gravel over another layer can be a legacy bed.
@@ -171,10 +172,20 @@ inline Cell thaw(Cell c, const Materials& m, float ground) {
     if (!std::isfinite(ground) || !s.from(c) || s.n < 2) return c;
     const int i = s.n - 1;
     const float deep = ground - s.height(c.base);
-    if (s.id[i] != m.gravel || s.t[i] < armor + .01f || s.t[i] > gravelBed + .005f || m.kind(s.id[i - 1]) == Kind::Stays ||
+    if (s.id[i] != m.gravel || s.t[i] < armor + .01f || s.t[i] > .305f || m.kind(s.id[i - 1]) == Kind::Stays ||
         (std::abs(deep - .3f) > .006f && std::abs(deep - 1) > .006f)) return c;
     s.id[i] = s.id[i - 1];
     s.to(c);
+    return c;
+}
+
+// Maps come with 10 m of ground in each column. With the depth limit off, lower the column's base by whole meters and
+// thicken the soil on it as much, so that water always has that depth to cut. The surface stays where it is.
+inline Cell deepen(Cell c, const Materials& m) {
+    int i = 0;
+    while (i < 4 && !(c.thickness[i] > 0)) ++i;
+    if (i == 4 || !std::isfinite(c.height()) || m.kind(c.material[i] & 31) == Kind::Stays) return c;
+    if (const float more = std::ceil(c.base + cutLimit - c.height()); more > 0) c.base -= more, c.thickness[i] += more;
     return c;
 }
 
@@ -220,6 +231,11 @@ inline Deposit deposit(const Cell& c, const Strata& s, const Materials& m, float
     return d;
 }
 
+// How fast a natural streambed wears, in meters per second for each pascal over the threshold. Jet tests on 176 streambeds
+// found about 0.1 cm3 for each newton-second, divided by the square root of the threshold (USDA NSL Technical Report 26).
+// The rates in `Materials` are for freshly tilled fields.
+inline float naturalRate(float threshold) { return 1e-7f / std::sqrt(threshold); }
+
 // `ground` is the column's original height. A surface at or under it is native ground. `river` marks the bed of one of
 // the map's own rivers. Maps come with those beds packed solid, so packing slows water there only on soil that stands
 // more than `bedDepth` over the bed, such as a packed causeway. Fresh deposits that thick are loose anyway.
@@ -236,9 +252,12 @@ inline Look look(const Cell& c, const Materials& m, float line, float ground = -
     if (soil.kind == Kind::Stays) return out;
     out.mix = soil.kind == Kind::Mix;
     if (out.mix && !out.lag && s.n == 4) return out;  // No slot for the gravel it leaves.
-    out.rate = soil.rate * (river && out.top <= ground + bedDepth ? 1 : looseness(c.packing));
-    const float settled = out.top <= ground + .02f ? 1.f : std::clamp((c.packing / 65535.f - .6f) / .3f, 0.f, 1.f);
+    const bool native = out.top <= ground + .02f;
+    const float settled = native ? 1.f : std::clamp((c.packing / 65535.f - .6f) / .3f, 0.f, 1.f);
     out.threshold = soil.threshold + (soil.firm - soil.threshold) * settled;
+    // Sand has no such strength.
+    if (m.natural && native && soil.sandy < .5f) out.rate = std::min(soil.rate, naturalRate(out.threshold));
+    else out.rate = soil.rate * (river && out.top <= ground + bedDepth ? 1 : looseness(c.packing));
     out.sandy = soil.sandy;
     // Gusts cut a firm surface slowly, but the rate of the loose soil above must not run on into it.
     const auto gives = [&](float threshold) { return out.room > 0 ? shear > threshold : excess(shear, threshold) > 0; };
@@ -306,26 +325,7 @@ inline float cut(Cell& c, const Materials& m, float line, float drop, float grou
         // would discard real remainders and let water cut past the floor.
         if (s.t[i] <= 1e-5f) s.drop(i);
     }
-    // A cut that reaches the line exposes a gravel bed. Count the cover left
-    // by a mix toward that bed, and replace only the soil it still needs.
-    const float top = s.height(c.base);
-    if (!(top < start)) return 0;
-    if (m.gravel >= 0 && top - line < .005f && s.n) {
-        Strata bed = s;
-        float cover = 0;
-        while (bed.n && bed.id[bed.n - 1] == m.gravel) cover += bed.t[--bed.n];
-        const float existing = cover;
-        while (bed.n && cover < gravelBed && m.kind(bed.id[bed.n - 1]) != Kind::Stays) {
-            const float q = std::min(gravelBed - cover, bed.t[bed.n - 1]);
-            cover += q;
-            if ((bed.t[bed.n - 1] -= q) <= 1e-5f) --bed.n;
-        }
-        if (cover > existing) {
-            bed.push(m.gravel, cover);
-            Cell trial = c;
-            if (bed.to(trial)) s = bed;
-        }
-    }
+    if (!(s.height(c.base) < start)) return 0;
     Cell next = c;
     if (!s.to(next)) return 0;
     const float made = start - next.height();

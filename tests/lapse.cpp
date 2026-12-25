@@ -212,9 +212,10 @@ double dug(const World& map, const std::vector<float>& start) {
 }
 // The walls slide as far in the same river time, whatever the speed of the bed. The water covers them, because slides at
 // the edge of a small pond also make waves, and a fast bed makes higher ones.
-double slid(float bed) {
+double slid(float bed, bool own = false) {
     const auto map = pond(bed, 30);
     const std::vector<float> start(map->f[Z], map->f[Z] + map->size());
+    if (own) std::copy(start.begin(), start.end(), map->f[FIRST]);
     Lapse water(*map, settings(bed), bed, true);
     for (int k = int(1200 / (water.beat() * bed)); k > 0; --k) water.update();
     water.store();
@@ -224,6 +225,7 @@ void slides() {
     const double real = slid(1), quick = slid(10);
     std::printf("  a steep pond wall slides %.0f m3 in real time and %.0f m3 at ten times the speed\n", real, quick);
     CHECK(real > 100 && std::abs(quick / real - 1) < .05);
+    CHECK(slid(10, true) < 1);  // The map came with these walls, so they stand.
 }
 
 // Sand can't stand as a pillar, even on rock. Only the sand slides.

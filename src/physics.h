@@ -727,7 +727,7 @@ inline float channels(const World& w, int i) {
 // How far the bed may drop where water leaves the map. The river beyond the map wears down too, but nothing models it, so
 // the exit follows the river on the map: over its last 8 m the bed falls at most as steeply as before that, within 1% to
 // 10%. The gentler of the slopes over 8 m and 32 m counts, so that a step that wears its way upstream doesn't. Without
-// this, the exit wears down to the gravel line at once and leaves a waterfall at the edge.
+// this, the exit wears down to the depth limit at once and leaves a waterfall at the edge.
 inline float spare(const World& w, const Params& p, int y, int x) {
     const bool rows = y == 0 || y == w.rows - 1;
     const int i = w.at(y, x), in = (rows ? w.stride : 1) * ((rows ? y : x) == 0 ? 1 : -1), most = (rows ? w.rows : w.cols) - 1;
@@ -1063,7 +1063,7 @@ inline void soften(World& w, const Params& p) {
                     if (w.portions.contains(n)) continue;
                     // A deposit scheduled here or arriving from a neighbor
                     // can't supply native soil for a second cut. Otherwise
-                    // the loose layer can extend through the gravel floor.
+                    // the loose layer can extend under the depth limit.
                     const float cut = (dz[n] - dd[n]) + (az[n] - ad[n]);
                     if (cut + t < -scourFraction * contactDepth(w, n)) continue;
                     if (!(excess(w.f[TE][n], w.f[TC][n]) > 0) || w.f[K][n] <= 0 || w.f[K][n] < w.f[K][i] ||
