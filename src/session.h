@@ -304,7 +304,7 @@ class Session {
     SRWLOCK gate = SRWLOCK_INIT;
     Totals totals{};                 // Guarded by `gate`.
     std::string notice;              // Guarded by `gate`.
-    double dug = 0, moved = 0;       // Soil that players and the mod moved, in cubic meters at 1 m cells. Physics thread only.
+    double dug = 0, wrote = 0;       // Soil that players and the mod moved, in cubic meters at 1 m cells. Physics thread only.
     double raised = 0, lowered = 0;  // The same for every change that the mod didn't write.
     SedimentBudget sediment;         // Physics thread only.
     Recycler recycler;               // Physics thread only.
@@ -773,7 +773,7 @@ class Session {
                     const float other = p.z - w.f[Z][i] - s.made[k];
                     (other > 0 ? raised : lowered) += std::abs(other);
                     if (std::abs(other) > .3f) dug += std::abs(other);  // Loose soil that settles by itself mostly moves less.
-                    moved += std::abs(s.made[k]);
+                    wrote += std::abs(s.made[k]);
                 }
                 w.f[Z][i] = p.z;
                 if (s.detail && !p.portions.empty()) w.portions[i] = std::move(p.portions);
@@ -1045,7 +1045,7 @@ class Session {
         std::vector<Inlet> then;       // What the springs brought at that time.
         double age = 0;                // River days until then.
         const bool worn = restore(*before) > .1;
-        dug = moved = raised = lowered = 0;
+        dug = wrote = raised = lowered = 0;
         bool follows = !worn;  // The river started on the original map with these springs, so its own sand counts.
         Split split = Split::of(speed);
         float bed = worn ? split.bed() : split.early(0);
@@ -1165,7 +1165,7 @@ class Session {
             }
 
             // The first truckloads that a player moves can turn the river. Banks that fall in after a cut belong to the river.
-            if (follows && dug > 20 + .05 * moved) follows = false, learned = 0, sampling = false;
+            if (follows && dug > 20 + .05 * wrote) follows = false, learned = 0, sampling = false;
 
             // Change the speed of the bed once the springs' sand at that speed is known.
             split = Split::of(speed);
