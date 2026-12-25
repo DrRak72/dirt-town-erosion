@@ -22,11 +22,16 @@ FLOW float natural(const View& v, int i) { return v(KD, i) <= 0 ? 0 : fmaxf(0.f,
 // The water already stands on every change up to the start of this update, written or not. Only later ones take up room.
 FLOW float fillSpace(const View& v, int i) { return fmaxf(0.f, .5f * v(FULL, i) - fmaxf(0.f, v(GROUND, i) + v(ACC, i) - v(BED, i))); }
 FLOW float lands(const View& v, int i) { return v(SAND, i) > .5f ? 1.f : 0.f; }  // Share of what settles here that becomes sand.
+// Water sorts the map's own ground while it cuts down. The stones that it can't move stay behind and cover the bed. For
+// this ground, LAG holds the meters that the water has cut. In a mix, it holds the thickness of the gravel.
+FLOW bool sorts(const View& v, int i) {
+    return v.q.sorting > 0 && v(GRAVEL, i) == 0 && v(SAND, i) < .5f && v(BED, i) - v(DEP, i) <= v(FIRST, i) + .02f;
+}
 struct Wear { float rate, gravel; };
 FLOW Wear wear(const View& v, int i, float shear) {
     const Wear none = {0, 0};
     if (!(v(KD, i) > 0)) return none;
-    const float rate = v(KD, i) * excess(shear, v(TC, i));
+    const float rate = v(KD, i) * excess(shear, v(TC, i) + (sorts(v, i) ? v.q.sorting * v(LAG, i) : 0));
     if (!(rate > 0)) return none;
     if (v(GRAVEL, i) > 0) {
         const Wear mixed = {rate * fmaxf(0.f, 1 - v(LAG, i) / v.q.armor) * (1 - v.q.coarse), v.q.coarse / (1 - v.q.coarse)};
@@ -178,7 +183,7 @@ CELLS(planCells) {
                 if (loose - a < .005f) {
                     const Wear soil = wear(v, i, tau);
                     const float c = fminf(fminf(soil.rate * room * v.q.tick, fmaxf(0.f, natural(v, i) - already)), most - a);
-                    dz -= c, ds += c * slow, dl += c * soil.gravel;
+                    dz -= c, ds += c * slow, dl += sorts(v, i) ? c : c * soil.gravel;
                 }
             }
         }

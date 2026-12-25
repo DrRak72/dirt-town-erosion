@@ -49,6 +49,7 @@ enum { H, Z, Q, R, SRC, LEVEL, S, ACC, DEP, LAG, ZMIN, K, TC, MIX, EDGE, OUT_, S
 struct Params {
     float n2, cmax, taufull, ws, kdep, tcdep, armor, coarse, side, guard, hold, step, band, pull, cap, dtmax, share, dx;
     int tick, cells;  // Seconds between bed updates, and cells that the offline test may write per second.
+    float sorting = 0;  // Time lapse: pascals that the map's own ground gains for each meter that the water cuts. See `stones`.
 };
 
 // The tuned values. `speed` is the erosion multiplier: 1 is the published field rate. `ws` is how fast sand settles:

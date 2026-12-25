@@ -42,6 +42,7 @@ struct Pars {
     int rows, cols, bc;
     bool commit;  // Without a game: write the changes to the ground at once.
     int pools;    // How many of the springs are pools. They come first.
+    float sorting;  // Pascals that the map's own ground gains for each meter that the water cuts.
 };
 struct Pace { float deep; unsigned moving, over1, over2, broken; };  // What the next update needs to choose its time step.
 struct Span { int from, to, steps; bool survey; };                   // Some of the small steps of an update.
@@ -121,7 +122,7 @@ struct Device {
 namespace erosion {
 // How to reach a speed: seconds of water for each second of play, and how many times faster than in real time the bed
 // changes. The river keeps its real course best with a slow bed, so use the slowest step for which the card can still
-// run the water. In the first two days a river changes the most, so begin in real time and take the steps up one by one.
+// run the water. In its first two days a new river changes the most, so begin in real time and take the steps up one by one.
 struct Split {
     static constexpr float steps[] = {1, 2, 5, 10}, usual = 250, days = 2;
     int step{};
@@ -400,7 +401,7 @@ class Lapse {
 
     // The world holds the water in H and the ground in Z. `commit` is for a world without a game.
     Lapse(World& world, const Params& p, float bed, bool commit) : w(world) {
-        d.pars = {p.n2, p.ws, 0, p.tcdep, p.armor, p.coarse, p.side, p.dx, p.dtmax, p.cap, 0, bed, 2 * p.dx, commit ? 1e9f : .5f, .35f, w.rows, w.cols, w.bc, commit, 0};
+        d.pars = {p.n2, p.ws, 0, p.tcdep, p.armor, p.coarse, p.side, p.dx, p.dtmax, p.cap, 0, bed, 2 * p.dx, commit ? 1e9f : .5f, .35f, w.rows, w.cols, w.bc, commit, 0, p.sorting};
         d.pars.kdep = defaults(bed).kdep;
         d.slice.dx = p.dx, d.slice.band = p.band, d.slice.n2 = p.n2, d.slice.nudge = false, d.slice.hasLoad = true;
         try {
@@ -559,6 +560,48 @@ inline std::unique_ptr<World> copyMap(const World& w, float soil = 1) {
     copy->mark(), copy->prime();
     return copy;
 }
+// The same on a grid with cells four times as wide, where a river day takes about a 35th of the time.
+inline std::unique_ptr<World> coarser(const World& w) {
+    auto copy = std::make_unique<World>((w.rows + 3) / 4, (w.cols + 3) / 4);
+    for (int r = 0; r < copy->rows; ++r)
+        for (int c = 0; c < copy->cols; ++c) {
+            const int to = copy->at(r, c);
+            double sum[COUNT]{};
+            float level = -1e9f, open = 0, closed = 0;
+            int ground = 0, soft = 0;
+            for (int y = r * 4; y < std::min(w.rows, r * 4 + 4); ++y)
+                for (int x = c * 4; x < std::min(w.cols, c * 4 + 4); ++x) {
+                    const int i = w.at(y, x);
+                    level = std::max(level, w.f[LEVEL][i]), open = std::max(open, w.f[EDGE][i]), closed = std::min(closed, w.f[EDGE][i]);
+                    sum[SRC] += w.f[SRC][i] / 16;
+                    if (!(w.f[Z][i] < 1e5f)) continue;
+                    ++ground;
+                    for (int k : {Z, FIRST, H, ZMIN, K, SAND, MIX}) sum[k] += w.f[k][i];
+                    if (w.f[K][i] > 0) ++soft, sum[TC] += w.f[TC][i];
+                }
+            copy->f[SRC][to] = float(sum[SRC]), copy->f[LEVEL][to] = level, copy->f[EDGE][to] = closed < 0 ? closed : open;
+            if (!ground) {
+                copy->f[Z][to] = copy->f[FIRST][to] = copy->f[ZMIN][to] = w.f[Z][w.at(r * 4, c * 4)];
+                continue;
+            }
+            for (int k : {Z, FIRST, H, ZMIN, K, SAND}) copy->f[k][to] = float(sum[k] / ground);
+            copy->f[MIX][to] = sum[MIX] > .5 * ground, copy->f[TC][to] = soft ? float(sum[TC] / soft) : 0;
+        }
+    copy->mark(), copy->prime();
+    return copy;
+}
+// What each of `springs` on the grid of `w` brings, if `from` was measured on the grid of `map`, a coarser copy.
+inline std::vector<Inlet> refined(std::vector<Inlet> springs, const World& w, const std::vector<Inlet>& from, const World& map) {
+    for (auto& s : springs) {
+        const int y = (s.cell / w.stride - 1) / 4, x = (s.cell % w.stride - 8) / 4;
+        double least = 1e18;
+        for (const auto& f : from) {
+            const double dy = f.cell / map.stride - 1 - y, dx = f.cell % map.stride - 8 - x, d = dy * dy + dx * dx;
+            if (d < least) least = d, s.share = f.share;
+        }
+    }
+    return springs;
+}
 
 // The soil that a river loses comes back in its springs over about this many river days, so the river ends up about this many
 // days of its own loss behind. In 3 days, Valley loses half as much, but the piles along its middle grow from 3 m to 5 m.
@@ -597,6 +640,7 @@ class Trial {
     }
     float bed() const { return fast; }
     const std::vector<Inlet>& springs() const { return river.springs; }
+    const World& world() const { return *map; }
     // Run one update. Returns true once the measurement is ready.
     bool step() {
         if (calm) {

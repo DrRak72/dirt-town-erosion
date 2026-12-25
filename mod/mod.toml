@@ -23,19 +23,19 @@ step = 1
 help = "How many times faster than real time the rivers age. At 100, a day of river takes 14 minutes. At 5000, it takes 17 seconds. If the graphics card or the game can't keep up, the rivers age more slowly but take the same course."
 
 [[setting]]
-name = "gpu"
+name = "25 cm grid"
 default = "1"
-help = "Use the graphics card. Turn this off for 1 m flow on the CPU. Applies the next time erosion starts."
+help = "Compute the rivers on the map's own 25 cm columns. Turn this off for 1 m cells: banks and bars get coarser, but a time lapse can run about 35 times faster, and it needs about 3 GB less memory. Applies the next time erosion starts."
 
 [[setting]]
 name = "time lapse"
 default = "1"
-help = "On NVIDIA cards, compute both the water and the bed on the card. This makes `speed` a true time scale. Turn it off for the 25 cm solver, which only speeds up the bed. Applies the next time erosion starts."
+help = "On NVIDIA cards, compute both the water and the bed on the card. This makes `speed` a true time scale. Turn this off to speed up only the bed. Applies the next time erosion starts."
 
 [[setting]]
-name = "fine time lapse"
-default = "0"
-help = "Run the time lapse on the map's own 25 cm columns instead of 1 m cells. Banks and bars get finer, but the river ages many times more slowly, and it needs about 3 GB more memory. Applies the next time erosion starts."
+name = "gpu"
+default = "1"
+help = "Use the graphics card. Turn this off to use the CPU, which always works on 1 m cells. Applies the next time erosion starts."
 
 [[setting]]
 name = "depth limit"

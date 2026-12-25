@@ -68,6 +68,18 @@ void records() {
     auto longer = bytes;
     longer.push_back(0);
     CHECK(!decode(longer, key, rows, cols, back));
+    CHECK(decode(bytes, key, rows, cols, back) && back.worn == std::vector<uint32_t>(r.ground.size()));
+    auto cut = r;
+    cut.worn.assign(r.ground.size(), 0), cut.worn[at(30, 70)] = 1234, cut.worn.back() = 200;
+    const auto more = encode(cut, key, rows, cols);
+    CHECK(decode(more, key, rows, cols, back) && back.worn == cut.worn && back.ground == r.ground);
+    for (size_t n = bytes.size() - 8; n < more.size(); ++n) CHECK(!decode({more.begin(), more.begin() + n}, key, rows, cols, back));
+    // A record of version 1 ends after the ground: the run of zeros for `worn` takes a 0 and the number of cells.
+    size_t run = 2;
+    for (size_t n = r.ground.size(); n >= 128; n >>= 7) ++run;
+    auto old = bytes;
+    old[7] = '1', old.resize(old.size() - run);
+    CHECK(decode(old, key, rows, cols, back) && back.worn.empty() && back.ground == r.ground);
 
     // The same ground matches. A pit doesn't change that.
     auto now = r.ground;

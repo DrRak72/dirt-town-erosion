@@ -1507,6 +1507,10 @@ void reloads(Water& water, const std::vector<Cell>& first) {
         std::printf("  %s: the ground lost %.1f m3, and %.1f waits\n", what, lost, waits);
         CHECK(std::abs(waits - lost) < .002 * std::abs(lost) + .2);
     };
+    // At the usual flow, the channel soon settles. A flood keeps it moving.
+    const auto springs = outlets;
+    for (size_t k = 4; k < outlets.size(); ++k) outlets[k].rate *= 4;
+    table(0x244C0, outlets);
     // The game saves while the river runs, and the river runs on.
     const auto early = saveGame();
     on_(.3f);
@@ -1545,9 +1549,17 @@ void reloads(Water& water, const std::vector<Cell>& first) {
     load(late, "back to an old save");
     // Before the first erosion, nothing waits.
     load(first, "from before the river ran");
+    outlets = springs, table(0x244C0, outlets);
+}
+// Cubic meters that the map's own river (left) or the channel that players dug (right) lost since `was`.
+double lostBeside(bool own, const std::vector<Cell>& was) {
+    double lost = 0;
+    for (int z = 0; z < N; ++z)
+        for (int x = own ? 120 : 330; x < (own ? 200 : 374); ++x) lost += std::max(0.f, was[at(z, x)].height() - ground[at(z, x)].height()) / 16;
+    return lost;
 }
 void timeLapse(Water& water, const std::vector<Cell>& first) {
-    values["speed"] = "5000", values["gpu budget"] = "100";
+    values["speed"] = "5000", values["gpu budget"] = "100", values["25 cm grid"] = "0";
     begin();
     renderBudget.percent = 100;  // No player waits for a frame here.
     turn();
@@ -1578,6 +1590,10 @@ void timeLapse(Water& water, const std::vector<Cell>& first) {
     // Off: the mod writes the rest of the bed. The soil in the water goes with the water.
     int worst = 0;
     const auto t = unload(worst);
+    // The map's own river has run there for ages, so its usual water moves next to nothing. The new channel wears.
+    const double own = lostBeside(true, first), dugOne = lostBeside(false, first);
+    std::printf("  the map's own river lost %.1f m3, and the channel that players dug %.1f\n", own, dugOne);
+    CHECK(own < 2 && dugOne > 100);
     CHECK(!session && logged("Net fill pending") && logs.back().find("The rivers aged") != std::string::npos);
     double cut = 0, fill = 0;
     int under = 0;
@@ -1641,12 +1657,16 @@ void timeLapse(Water& water, const std::vector<Cell>& first) {
             if (std::abs(ground[at(z, x)].height() - was[at(z, x)].height()) > .02f) ++(seen[size_t(z / 32) * (N / 32) + x / 32] ? changed : early);
     std::printf("  a flood changed %d columns near the game's water and %d elsewhere\n", changed, early);
     CHECK(changed > 1000 && early == 0);
+    play(water, [&] { return session->riverDays > from + .5; });
+    const double broken = lostBeside(true, was);
+    std::printf("  the flood broke %.1f m3 out of the map's own riverbed\n", broken);
+    CHECK(broken > 20);
     outlets = springs, table(0x244C0, outlets);
     leaving(site);
 }
 // The time lapse on the game's own 25 cm columns.
 void fineLapse(Water& water, const std::vector<Cell>& first) {
-    values["speed"] = "5000", values["gpu budget"] = "100", values["fine time lapse"] = "1";
+    values["speed"] = "5000", values["gpu budget"] = "100";  // 25 cm is the default.
     begin();
     renderBudget.percent = 100;
     turn();
@@ -1655,6 +1675,10 @@ void fineLapse(Water& water, const std::vector<Cell>& first) {
     play(water, [] { return session->riverDays >= .3; }, false);
     CHECK(session->bedSpeed == 10);
     std::printf("  river day %.2f, %.0f times real time, at most %d columns a second\n", session->riverDays.load(), session->pacedSpeed.load(), busiest);
+    // The springs' soil is measured on 1 m cells, so it doesn't take two days of this river.
+    play(water, [] { return !session->measuringSand; });
+    std::printf("  the springs' soil was ready on river day %.2f\n", session->riverDays.load());
+    CHECK(session->riverDays < 1.5 && !logged("Can't measure the springs' sand"));
     int worst = 0;
     const auto t = unload(worst);
     double cut = 0, fill = 0;
@@ -1669,12 +1693,14 @@ void fineLapse(Water& water, const std::vector<Cell>& first) {
     const double balance = t.cut - t.fill - t.left - t.water - t.balance;
     std::printf("  cut %.1f m3, settled %.1f, left %.1f, the springs brought %.1f, not written %.2f, balance %.3f, off in %d s\n",
                 cut, fill, t.left, t.returned, t.pending, balance, unloadSeconds);
+    std::printf("  the map's own river lost %.1f m3\n", lostBeside(true, first));
+    CHECK(lostBeside(true, first) < 2);
     CHECK(cut > 100 && fill > 1 && !under && !lockedWrites && !undermined(first));
     CHECK(std::abs((cut - fill) - (t.cut - t.fill)) < .05);
     CHECK(std::abs(balance) < .002 * t.cut + .05 && t.water < .01 && t.pending < std::max(1., .02 * cut));
     CHECK(std::abs(t.held - t.left) < .002 * t.cut + .05);
     // The same soil waits for a river on the other grid.
-    values["fine time lapse"] = "0";
+    values["25 cm grid"] = "0";
     begin();
     CHECK(session->lapse && !session->live().native);
     double waits = 0;
@@ -1688,7 +1714,7 @@ void lapseTrouble(Water& water) {
     ground = untouched;
     turn();
     // In real time, the river moves too.
-    values["speed"] = "1", values["gpu budget"] = "100";
+    values["speed"] = "1", values["gpu budget"] = "100", values["25 cm grid"] = "0";
     begin();
     renderBudget.percent = 100;
     play(water, [] { return session->riverDays > 0; });
@@ -1700,6 +1726,9 @@ void lapseTrouble(Water& water) {
     // The river takes the bed's speed up in steps, and measures its own sand from day 0.75. Once a player digs, that sand
     // doesn't count, so the mod measures on a copy of the original map at once. The river runs on when the card has no
     // room for that.
+    // Only a river that the map didn't come with needs the steps.
+    const auto own = std::exchange(recipe, {});
+    table(0x25A8, recipe);
     turn();
     key = true;
     for (const auto deadline = GetTickCount64() + patience; !session || session->backend != 3; Sleep(1)) {
@@ -1722,6 +1751,7 @@ void lapseTrouble(Water& water) {
     std::printf("  without a second river, the bed reached speed %.0f on river day %.2f\n", session->bedSpeed.load(), session->riverDays.load());
 
     // When the solver fails, the mod writes the rest of the bed, and the next solver takes over.
+    values["25 cm grid"] = "1";
     const auto springs = outlets;
     outlets.clear();
     for (int k = 0; k <= lapse::Device::maxSprings; ++k) outlets.push_back({k % 64 * 4 + X0, k / 64 * 4 + Z0, -100002, .001f});
@@ -1737,13 +1767,16 @@ void lapseTrouble(Water& water) {
     turn();
     CHECK(session && !session->lapse && !session->live().native);
     leaving(site);
+    recipe = own, table(0x25A8, recipe);
     // The settings choose the solver.
     turn();
-    for (const auto& [name, fine] : {std::pair{"time lapse", true}, std::pair{"gpu", false}}) {
-        values[name] = "0";
+    struct Choice { const char *lapse, *grid, *gpu; bool lapses, fine; };
+    for (const Choice c : {Choice{"1", "1", "1", true, true}, {"1", "0", "1", true, false}, {"0", "1", "1", false, true},
+                           {"0", "0", "1", false, false}, {"1", "1", "0", false, false}}) {
+        values["time lapse"] = c.lapse, values["25 cm grid"] = c.grid, values["gpu"] = c.gpu;
         key = true;
         turn();
-        CHECK(session && !session->lapse && session->live().native == fine);
+        CHECK(session && session->lapse == c.lapses && session->live().native == c.fine);
         leaving(site);
         turn();
     }

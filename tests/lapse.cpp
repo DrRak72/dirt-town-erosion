@@ -336,6 +336,33 @@ void returned() {
     CHECK(came > .7);
 }
 
+// Water sorts the map's own ground, and the stones that stay behind slow the cut. Ground that players placed on top has
+// no such protection. Returns the cubic meters cut by the end of each third.
+std::array<double, 3> sorted(float sorting, float placed) {
+    auto map = valley(10);
+    const std::vector<float> start(map->f[Z], map->f[Z] + map->size());
+    for (size_t i = 0; i < map->size(); ++i) map->f[FIRST][i] = start[i] - placed;
+    Params p = settings(10);
+    p.sorting = sorting;
+    Lapse river(*map, p, 10, true);
+    for (int k = 0; k < 450; ++k) river.update(false);
+    std::array<double, 3> cut;
+    for (double& c : cut) {
+        for (int k = 0; k < 1500; ++k) river.update();
+        river.store(), c = dug(*map, start);
+    }
+    double lag = 0;
+    for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) lag += map->f[LAG][map->at(y, x)];
+    CHECK(sorting > 0 && !placed ? lag > .3 * cut[2] : lag == 0);
+    return cut;
+}
+void stops() {
+    const auto free = sorted(0, 0), own = sorted(55, 0), fill = sorted(55, 20);
+    std::printf("  water cut %.0f, %.0f, and %.0f m3 of ordinary soil, but %.0f, %.0f, and %.0f of the map's own ground, and %.0f of placed soil\n",
+                free[0], free[1], free[2], own[0], own[1], own[2], fill[2]);
+    CHECK(own[2] < .7 * free[2] && std::abs(fill[2] / free[2] - 1) < .1);
+}
+
 // The bed waits at the limit when the game doesn't take the changes.
 void limit() {
     auto map = valley(10);
@@ -366,6 +393,7 @@ int main() try {
     pools();
     alone();
     returned();
+    stops();
     limit();
     std::puts("lapse: passed");
 } catch (const std::exception& e) {

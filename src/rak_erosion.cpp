@@ -69,8 +69,9 @@ void reportDeposits(const Ground& ground) {
 }
 
 const char* solverName(const Session& s) {
+    if (s.lapse) return "CUDA time lapse";  // It has no other backend, and says so before the card's first update.
     const int backend = s.backend;
-    return backend == 1 ? "CUDA" : backend == 2 ? "DirectCompute" : backend == 3 ? "CUDA time lapse" : "CPU";
+    return backend == 1 ? "CUDA" : backend == 2 ? "DirectCompute" : "CPU";
 }
 
 void performance(const Session& s, const Totals& t) {
@@ -113,11 +114,12 @@ enum class Solver { FineTimeLapse, TimeLapse, Fine, Coarse };
 Solver choose(Solver from) {
 #ifdef RAK_EROSION_GPU
     if (from == Solver::Coarse || !prefs::flag(api, modId, "gpu", true)) return Solver::Coarse;
+    const bool fine = prefs::flag(api, modId, "25 cm grid", true);
 #ifdef RAK_EROSION_CUDA
     if (from <= Solver::TimeLapse && prefs::flag(api, modId, "time lapse", true))
-        return from == Solver::FineTimeLapse && prefs::flag(api, modId, "fine time lapse", false) ? from : Solver::TimeLapse;
+        return from == Solver::FineTimeLapse && fine ? from : Solver::TimeLapse;
 #endif
-    return Solver::Fine;
+    return fine ? Solver::Fine : Solver::Coarse;
 #else
     (void)from;
     return Solver::Coarse;
@@ -230,7 +232,8 @@ void progress(Session& s, Stage stage) {
         else std::snprintf(line, sizeof line, "2/3   Preparing solver");
     } else if (stage == Stage::Settling) {
         const int percent = std::min(100, s.warmed.load() * 100 / Session::warmupSeconds);
-        std::snprintf(line, sizeof line, "3/3   Estimating currents   %d%%", percent);
+        if (s.balancing > 0) std::snprintf(line, sizeof line, "3/3   Finding the river's balance   %d min of flow", s.balancing.load() / 60);
+        else std::snprintf(line, sizeof line, "3/3   Estimating currents   %d%%", percent);
         std::snprintf(hint, sizeof hint, "%s   /   %s", solverName(s), s.live().native ? "25 cm" : "1 m");
     } else if (stage == Stage::Running && s.lapse && riverClock) {
         std::snprintf(line, sizeof line, "River day %.*f", s.riverDays < 10 ? 2 : 1, s.riverDays.load());
@@ -271,7 +274,8 @@ void report() {
     if (stage != Stage::Done) progress(s, stage);
     if (!api->Card && stage == Stage::Settling && now >= nextProgress) {
         char text[96];
-        std::snprintf(text, sizeof text, "Estimating currents for erosion. %d%% complete.", s.warmed * 100 / Session::warmupSeconds);
+        if (s.balancing > 0) std::snprintf(text, sizeof text, "Finding the river's balance. %d min of flow so far.", s.balancing.load() / 60);
+        else std::snprintf(text, sizeof text, "Estimating currents for erosion. %d%% complete.", s.warmed * 100 / Session::warmupSeconds);
         say(text);
         nextProgress = now + 15000;
     }
@@ -417,7 +421,7 @@ void tick(uintptr_t site) {
         if (!on) return say("Erosion off. The GPU stopped before the mod finished writing.");
         start(site, player, solverOnly, fine ? Solver::TimeLapse : lapse ? Solver::Fine : Solver::Coarse);
         if (session) say(fine ? "The time lapse can't run at 25 cm here. Erosion will use 1 m."
-                         : lapse ? "The time lapse can't run on this GPU. Erosion will use the regular solver."
+                         : lapse ? "The time lapse can't run on this GPU. Erosion will use another solver."
                                : "GPU unavailable. Erosion will use the CPU at 1 m.");
         return;
     }

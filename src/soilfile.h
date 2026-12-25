@@ -40,6 +40,7 @@ inline void keep(const std::wstring& folder, const std::wstring& path, const std
 struct VisitSoil {
     uint64_t key{};
     std::vector<SoilEntry> entries;  // Cubic meters at each spring.
+    std::vector<uint32_t> worn{};    // Time lapse: millimeters that water has cut into the map's own ground, by 1 m cell.
 };
 
 // ---- Waiting soil across visits. The game has no ID for a save, and players copy saves and go back to old ones. So each
@@ -50,6 +51,7 @@ struct SoilRecord {
     bool running{};  // The river was still moving the ground.
     std::vector<SoilEntry> entries;
     std::vector<uint32_t> ground;  // By 1 m cell, see `pack`.
+    std::vector<uint32_t> worn{};  // As in `VisitSoil`. Empty: nothing.
 
     // A cell's change from the map's own ground in millimeters, and whether it's under water.
     static uint32_t pack(int mm, bool wet) { return ((uint32_t(mm) << 1) ^ uint32_t(mm >> 31)) << 1 | uint32_t(wet); }
@@ -58,7 +60,7 @@ struct SoilRecord {
 };
 
 struct SoilHeader {
-    char tag[8]{'A', 'C', 'C', 'O', 'U', 'N', 'T', '1'};
+    char tag[8]{'A', 'C', 'C', 'O', 'U', 'N', 'T', '2'};
     uint64_t key{};
     int64_t time{};
     int rows{}, cols{}, running{}, entries{};
@@ -74,16 +76,19 @@ inline std::vector<uint8_t> encode(const SoilRecord& r, uint64_t key, int rows, 
         for (; v >= 128; v >>= 7) out.push_back(uint8_t(v | 128));
         out.push_back(uint8_t(v));
     };
-    for (size_t i = 0; i < r.ground.size();) {
-        put(r.ground[i]);
-        if (r.ground[i]) {
-            ++i;
-            continue;
+    const auto pack = [&](const std::vector<uint32_t>& cells) {
+        for (size_t i = 0; i < cells.size();) {
+            put(cells[i]);
+            if (cells[i]) {
+                ++i;
+                continue;
+            }
+            const size_t from = i;  // Most of a map is dry and unchanged: a 0 and the number of such cells.
+            while (i < cells.size() && !cells[i]) ++i;
+            put(uint32_t(i - from));
         }
-        const size_t from = i;  // Most of a map is dry and unchanged: a 0 and the number of such cells.
-        while (i < r.ground.size() && !r.ground[i]) ++i;
-        put(uint32_t(i - from));
-    }
+    };
+    pack(r.ground), pack(r.worn.empty() ? std::vector<uint32_t>(r.ground.size()) : r.worn);
     return out;
 }
 inline bool decode(const std::vector<uint8_t>& in, uint64_t key, int rows, int cols, SoilRecord& r) {
@@ -91,7 +96,8 @@ inline bool decode(const std::vector<uint8_t>& in, uint64_t key, int rows, int c
     const SoilHeader want;
     if (in.size() < sizeof head) return false;
     std::memcpy(&head, in.data(), sizeof head);
-    if (std::memcmp(head.tag, want.tag, sizeof head.tag) || head.key != key || head.rows != rows || head.cols != cols || head.entries < 0 ||
+    const bool older = head.tag[7] == '1';  // A record without `worn`.
+    if (std::memcmp(head.tag, want.tag, 7) || (!older && head.tag[7] != want.tag[7]) || head.key != key || head.rows != rows || head.cols != cols || head.entries < 0 ||
         size_t(head.entries) > (in.size() - sizeof head) / sizeof(SoilEntry)) return false;
     r.time = head.time, r.running = head.running != 0;
     r.entries.resize(head.entries);
@@ -110,13 +116,17 @@ inline bool decode(const std::vector<uint8_t>& in, uint64_t key, int rows, int c
         return false;
     };
     const size_t cells = size_t(rows) * cols;
-    r.ground.clear(), r.ground.reserve(cells);
-    while (r.ground.size() < cells) {
-        uint32_t v = 0, n = 1;
-        if (!take(v) || (!v && !take(n)) || !n || n > cells - r.ground.size()) return false;
-        r.ground.insert(r.ground.end(), n, v);
-    }
-    return at == in.size();
+    const auto unpack = [&](std::vector<uint32_t>& out) {
+        out.clear(), out.reserve(cells);
+        while (out.size() < cells) {
+            uint32_t v = 0, n = 1;
+            if (!take(v) || (!v && !take(n)) || !n || n > cells - out.size()) return false;
+            out.insert(out.end(), n, v);
+        }
+        return true;
+    };
+    r.worn.clear();
+    return unpack(r.ground) && (older || unpack(r.worn)) && at == in.size();
 }
 
 struct SoilMatch {
