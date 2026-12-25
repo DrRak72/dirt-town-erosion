@@ -338,6 +338,22 @@ void inspect(const std::vector<Cell>& start, const Totals& t, double stale = .02
     smooth(start);
 }
 
+// The game's own folder, with one player's saves.
+std::wstring testFolder() { return saves.substr(0, saves.find_last_of(L'\\')); }
+std::wstring gameSaves() { return testFolder() + L"\\game\\1\\saves"; }
+// The game writes a save. Returns the ground in it.
+std::vector<Cell> saveGame() {
+    const auto kept = ground;
+    if (FILE* f = _wfsopen((gameSaves() + L"\\site.save").c_str(), L"wb", _SH_DENYNO)) std::fputs("ground", f), std::fclose(f);
+    return kept;
+}
+// The soil that the ground lost since `first`, in cubic meters.
+double missing(const std::vector<Cell>& first, const std::vector<Cell>& now) {
+    double sum = 0;
+    for (size_t i = 0; i < now.size(); ++i) sum += double(first[i].height()) - now[i].height();
+    return sum / 16;
+}
+
 int unloadSeconds{};
 constexpr int mostPerSecond = 11 * 222;  // A second of 60 steps touches up to 11 sends.
 // Switch erosion off and tick until the soil in the water is written and the session ends. `worst` gets the most
@@ -382,12 +398,8 @@ void settled(const std::vector<Cell>& start, const Totals& t) {
 }  // namespace
 
 void clearSaves() {
-    WIN32_FIND_DATAW found;
-    HANDLE h = FindFirstFileW((saves + L"\\*").c_str(), &found);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do DeleteFileW((saves + L"\\" + found.cFileName).c_str());
-    while (FindNextFileW(h, &found));
-    FindClose(h);
+    for (const auto& folder : {saves, gameSaves()})
+        eachFile(folder + L"\\*", [&](const WIN32_FIND_DATAW& f) { DeleteFileW((folder + L"\\" + f.cFileName).c_str()); });
 }
 
 // Another player's ground after the queues have emptied must be this player's ground.
@@ -1058,9 +1070,9 @@ void recycling(Water& water) {
     std::printf("  saved %.1f m3 at the stop, and read %.1f on restart\n", saved, next.held - next.left);
     CHECK(off.left > 1 && next.returned == 0);
     CHECK(std::abs(next.held - next.left - saved) < .1);
-    unload(worst);
+    auto stop = unload(worst);
 
-    // Each save reuses the site address and already excavated ground. Only a restart within a visit can inherit soil.
+    // A new visit to the same ground finds the soil that waited there, in every mode.
     for (const char* mode : {"solo", "host", "guest"}) {
         leaving(site);
         player = std::string(mode) == "guest" ? 2 : 0;
@@ -1070,24 +1082,33 @@ void recycling(Water& water) {
         if (player) net.join(0, true, 0, ground);
         begin();
         const auto first = run(water, 12).t;
-        std::printf("  %s new visit read %.1f m3\n", mode, first.held - first.left);
-        CHECK(std::abs(first.held - first.left) < .1);
+        std::printf("  %s new visit read %.1f m3 of %.1f\n", mode, first.held - first.left, stop.held + stop.balance);
+        CHECK(std::abs(first.held - first.left - stop.held - stop.balance) < .1);
         const auto paused = unload(worst);
         CHECK(paused.held + paused.balance > .2);
         begin();
         const auto resumed = run(water, 12).t;
         CHECK(std::abs(resumed.held - resumed.left - paused.held - paused.balance) < .1);
-        unload(worst);
-
-        leaving(site);
-        begin();
-        const auto other = run(water, 12).t;
-        std::printf("  %s second save read %.1f m3\n", mode, other.held - other.left);
-        CHECK(std::abs(other.held - other.left) < .1);
-        unload(worst);
+        stop = unload(worst);
     }
     leaving(site);
     player = 0, session_ = 0, online = false;
+
+    // In another world, the river on this map wore a third less. It gets back what that ground lost.
+    const auto here = ground;
+    double less = 0;
+    for (int i = 0; i < int(ground.size()); ++i)
+        if (const float worn = untouched[i].height() - ground[i].height(); worn > .02f) ground[i].thickness[2] += worn / 3, less += worn / 48;
+    begin();
+    const auto world = run(water, 12).t;
+    std::printf("  another world read %.1f m3 of %.1f\n", world.held - world.left, stop.held + stop.balance - less);
+    CHECK(less > 10 && std::abs(world.held - world.left - (stop.held + stop.balance - less)) < .05 * less);
+    leaving(site);
+    ground = here;
+    begin();
+    const auto back = run(water, 12).t;
+    CHECK(std::abs(back.held - back.left - stop.held - stop.balance) < .1);
+    leaving(site);
 
     // Another save of the same map lost no soil, so it gets none.
     ground = untouched;
@@ -1446,6 +1467,67 @@ template <class Ready> void play(Water& water, Ready ready, bool share = true) {
         CHECK(GetTickCount64() < deadline);
     }
 }
+// The soil that waits belongs to a save. Only the river and `dig` moved the ground since `first`, so the ground in a save
+// tells how much waits. Starts and ends while the river runs.
+void reloads(Water& water, const std::vector<Cell>& first) {
+    const auto on_ = [&](float days) { const float from = session->riverDays; play(water, [&] { return session->riverDays >= from + days; }); };
+    double dug = 0;  // By players, in the ground that is loaded.
+    const auto dig = [&](int z0, float deep) {
+        for (int z = z0; z < z0 + 40; ++z) for (int x = 300; x < 340; ++x) ground[at(z, x)].thickness[2] -= deep, dug += deep / 16;
+    };
+    const auto load = [&](const std::vector<Cell>& save, const char* what, bool digs = false) {
+        leaving(site);
+        CHECK(!session && visitSoil.entries.empty());
+        ground = save;
+        if (digs) dig(400, 1);  // Before erosion starts.
+        const auto loaded = ground;
+        begin();
+        renderBudget.percent = 100;
+        double waits = 0;
+        for (const auto& e : visitSoil.entries) waits += e.sand + e.mud;
+        const double lost = missing(first, loaded) - dug;
+        std::printf("  %s: the ground lost %.1f m3, and %.1f waits\n", what, lost, waits);
+        CHECK(std::abs(waits - lost) < .002 * std::abs(lost) + .2);
+    };
+    // The game saves while the river runs, and the river runs on.
+    const auto early = saveGame();
+    on_(.3f);
+    const auto late = saveGame();
+    on_(.3f);
+    CHECK(missing(first, early) > 10 && std::abs(missing(first, late) - missing(first, early)) > 10);
+    load(late, "saved while the river ran");
+    on_(.2f);
+    load(early, "an older save");
+    on_(.2f);
+    load(early, "the same save again, with some digging", true);
+    dug = 0;
+    // The river runs on while the game writes the file.
+    load(late, "back to the last save");
+    on_(.5f);
+    const auto slow = ground;
+    CHECK(std::abs(missing(first, slow) - missing(first, late)) > 1);
+    on_(.05f);
+    const auto then = saveGame();
+    double moved = 0;
+    for (size_t i = 0; i < ground.size(); ++i) moved += std::abs(then[i].height() - slow[i].height()) / 16;
+    on_(.2f);
+    std::printf("  the river moved %.1f m3 while the game wrote a save\n", moved);
+    CHECK(moved > 1);
+    load(slow, "a save that took a while");
+    on_(.2f);
+    load(early, "an older save once more");
+    // Erosion stops, a player digs, and then the game saves.
+    int worst = 0;
+    unload(worst);
+    dig(300, .5f);
+    load(saveGame(), "saved after a stop and some digging");
+    dug = 0;
+    // The game closes without a save, so the player gets the last one.
+    on_(.2f);
+    load(late, "back to an old save");
+    // Before the first erosion, nothing waits.
+    load(first, "from before the river ran");
+}
 void timeLapse(Water& water, const std::vector<Cell>& first) {
     values["speed"] = "5000", values["gpu budget"] = "100";
     begin();
@@ -1506,6 +1588,7 @@ void timeLapse(Water& water, const std::vector<Cell>& first) {
     const auto next = session->report();
     std::printf("  %.1f m3 waited at the stop, and %.1f after the restart\n", t.held + t.balance, next.held - next.left);
     CHECK(t.held > 10 && std::abs(next.held - next.left - t.held - t.balance) < .002 * t.cut + .1);
+    reloads(water, first);
     // A slower bed needs its own measurement.
     values["speed"] = "1000";
     play(water, [] { return session->measuringSand.load(); });
@@ -1630,6 +1713,8 @@ int main(int count, char** words) {
     GetTempPathW(MAX_PATH, temp);
     saves = std::wstring(temp) + L"rak_erosion_site_" + std::to_wstring(GetCurrentProcessId()) + L"\\rak_erosion";
     savedFolder = [] { return saves; };
+    savesRoot = [] { return testFolder() + L"\\game"; };
+    for (const auto& folder : {testFolder(), testFolder() + L"\\game", testFolder() + L"\\game\\1", gameSaves()}) CreateDirectoryW(folder.c_str(), nullptr);
     freeSite[0] = [](uintptr_t s, uintptr_t, uintptr_t, uintptr_t) { return freed = s, uintptr_t{}; };
     netStep = [](uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return net.run(ground), uintptr_t{}; };
     build();
@@ -1663,6 +1748,5 @@ int main(int count, char** words) {
     else hosting(*water, first);
     detach();
     clearSaves();
-    RemoveDirectoryW(saves.c_str());
-    RemoveDirectoryW(saves.substr(0, saves.find_last_of(L'\\')).c_str());
+    for (const auto& folder : {saves, gameSaves(), testFolder() + L"\\game\\1", testFolder() + L"\\game", testFolder()}) RemoveDirectoryW(folder.c_str());
 }

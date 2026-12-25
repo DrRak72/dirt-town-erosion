@@ -1,8 +1,11 @@
 // Offline checks for column edits: what water may move, how a mix splits, and where a cut stops.
 #include "../src/physics.h"
 #include "../src/soil.h"
+#include "../src/soilfile.h"
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
+#undef near
 
 using namespace erosion;
 #define CHECK(x) ((x) ? void() : (std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x), std::exit(1)))
@@ -38,7 +41,84 @@ float total(const Cell& c, int id) {
 }
 }  // namespace
 
+// The records of waiting soil: damaged files, other rivers, and old files.
+void records() {
+    constexpr int rows = 60, cols = 90;
+    constexpr uint64_t key = 0xabcdef;
+    const auto at = [](int y, int x) { return size_t(y) * cols + x; };
+    // A river 6 m wide that cut 1 m on average, and a pit beside it.
+    const auto river = [&](int middle, int deep) {
+        std::vector<uint32_t> g(size_t(rows) * cols);
+        for (int y = 0; y < rows; ++y)
+            for (int x = middle - 3; x < middle + 3; ++x) g[at(y, x)] = SoilRecord::pack(-deep - 7 * y, true);
+        for (int y = 20; y < 30; ++y)
+            for (int x = 70; x < 85; ++x) g[at(y, x)] = SoilRecord::pack(-3000, false);
+        return g;
+    };
+    for (int mm : {0, 1, -1, 20, -12345, 9'000'000, -9'000'000})
+        for (bool wet : {false, true}) CHECK(SoilRecord::change(SoilRecord::pack(mm, wet)) == mm && SoilRecord::wet(SoilRecord::pack(mm, wet)) == wet);
+
+    const SoilRecord r{123456789, true, {{-1, -1, 1.5, 2.5}, {40, 80, 100, 300}}, river(30, 800)};
+    const auto bytes = encode(r, key, rows, cols);
+    SoilRecord back;
+    CHECK(decode(bytes, key, rows, cols, back) && back.time == r.time && back.running && back.ground == r.ground);
+    CHECK(back.entries.size() == 2 && back.entries[1].x == 40 && back.entries[1].z == 80 && back.entries[1].mud == 300);
+    CHECK(!decode(bytes, key + 1, rows, cols, back) && !decode(bytes, key, cols, rows, back));
+    for (size_t n = 0; n < bytes.size(); ++n) CHECK(!decode({bytes.begin(), bytes.begin() + n}, key, rows, cols, back));
+    auto longer = bytes;
+    longer.push_back(0);
+    CHECK(!decode(longer, key, rows, cols, back));
+
+    // The same ground matches. A pit doesn't change that.
+    auto now = r.ground;
+    CHECK(match(r, now).apart == 0 && match(r, now).alike == 1 && takenSince(r, now, rows, cols, 1, INT_MAX) == 0);
+    for (int y = 40; y < 50; ++y) for (int x = 60; x < 80; ++x) now[at(y, x)] = SoilRecord::pack(-2000, false);
+    CHECK(match(r, now).apart == 0 && takenSince(r, now, rows, cols, 1, INT_MAX) == 0);
+    // A map that no river has worn is as far off as can be, and a river elsewhere too.
+    const std::vector<uint32_t> untouched(r.ground.size());
+    CHECK(match(r, untouched).apart == 1 && match(r, river(45, 800)).apart == 1 && match({}, {}).apart == 1);
+    // At another depth, the ground tells the difference: 360 cells by 100 mm.
+    CHECK(match(r, river(30, 900)).apart < .11 && match(r, river(30, 900)).alike == 0);
+    CHECK(std::abs(takenSince(r, river(30, 900), rows, cols, 1, INT_MAX) - 36) < 1e-9);
+    // The river wore 100 cells down by 30 mm after the save, and the record came then. A player also dug 1 m deep there.
+    now = r.ground;
+    const auto lift = [&](int y, int x, int mm) { now[at(y, x)] = SoilRecord::pack(SoilRecord::change(now[at(y, x)]) + mm, true); };
+    for (int y = 0; y < 20; ++y) for (int x = 28; x < 33; ++x) lift(y, x, 30);
+    for (int x = 28; x < 33; ++x) lift(50, x, -1000);
+    CHECK(std::abs(match(r, now).alike - 255. / 360) < 1e-9);
+    CHECK(std::abs(takenSince(r, now, rows, cols, 1, 500) + 3) < 1e-9 && std::abs(takenSince(r, now, rows, cols, 1, INT_MAX) - 2) < 1e-9);
+
+    // Old records go, except the one that a save still needs.
+    wchar_t temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    const auto root = std::wstring(temp) + L"rak_erosion_soil_" + std::to_wstring(GetCurrentProcessId()), folder = root + L"\\rak_erosion";
+    const auto saves = root + L"\\game\\1\\saves";
+    for (const auto& d : {root, root + L"\\game", root + L"\\game\\1", saves}) CreateDirectoryW(d.c_str(), nullptr);
+    FILETIME clock;
+    GetSystemTimeAsFileTime(&clock);
+    const int64_t minute = 60 * 10'000'000ll, start = fileTime(clock) - 100 * minute;
+    const auto name = [&](uint64_t map, int i) {
+        wchar_t text[56];
+        swprintf_s(text, L"\\%016llx-%016llx.account", map, uint64_t(start + i * minute));
+        return folder + text;
+    };
+    for (int i = 0; i < 20; ++i) keep(folder, name(key, i), bytes);
+    keep(folder, name(key + 1, 0), bytes);
+    keep(saves, saves + L"\\valley.save", bytes);
+    const HANDLE f = CreateFileW((saves + L"\\valley.save").c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    const int64_t written = start + 5 * minute + minute / 2;
+    const FILETIME stamp{DWORD(written), DWORD(written >> 32)};
+    CHECK(f != INVALID_HANDLE_VALUE && SetFileTime(f, nullptr, nullptr, &stamp) && CloseHandle(f));
+    pruneSoil(folder, key, root + L"\\game", 8);
+    const auto left = soilRecords(folder, key);
+    CHECK(left.size() == 9 && left[0].first == start + 5 * minute && left[1].first == start + 12 * minute && left[8].first == start + 19 * minute);
+    CHECK(soilRecords(folder, key + 1).size() == 1);
+    for (const auto& d : {folder, saves}) eachFile(d + L"\\*", [&](const WIN32_FIND_DATAW& e) { DeleteFileW((d + L"\\" + e.cFileName).c_str()); });
+    for (const auto& d : {folder, saves, root + L"\\game\\1", root + L"\\game", root}) RemoveDirectoryW(d.c_str());
+}
+
 int main() {
+    records();
     const auto m = stock();
     CHECK(m.gravel == Gravel && m.fine == Dirt);
     for (int id : {Gravel, Rock, Ore, Snow}) CHECK(m.kind(id) == Kind::Stays);

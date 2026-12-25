@@ -120,7 +120,7 @@ That alone replaces only part of what a river loses, so all the soil that leaves
 
 The amounts come from the map itself, so this works on any map. A river still wears its bed down and builds bars, but the loss levels off. On Valley at speed 5,000, the river is short 56,000 m³ of soil on average from day 20 to day 40, and 55,000 m³ from day 40 to day 60. It swings between 17,000 and 77,000 m³ as the lower river fills up and digs itself out. Without the return, it's short 164,000 m³ on day 60 and still losing more.
 
-The missing soil waits for one visit, the same as with the other solvers.
+The missing soil waits with your save, the same as with the other solvers. See [Soil and saves](#soil-and-saves).
 
 ### With the other solvers
 
@@ -132,9 +132,22 @@ Piles don't keep growing either. Where the bed has risen more than about 0.5 m, 
 
 Each river keeps its own soil. The mod traces the water from every spring every 10 seconds, and rivers that meet split their soil by how much their springs flow.
 
-Waiting soil lasts for one visit, whether you're solo, hosting, or a guest. You can switch erosion off and on without losing it. Leaving the site, changing player slots, or reloading the mod clears it, even if you reopen the same save. If you have `.soil` files from an earlier version, the mod ignores them and leaves them alone.
+Waiting soil stays with your save. You can also switch erosion off and on without losing it. See [Soil and saves](#soil-and-saves).
 
 Waterfalls and the last stretch before the map edge can still wear down to the gravel line, and lakes and ponds keep the soil that settles in them. If you turn `recycle` off, the mod keeps collecting soil for later.
+
+### Soil and saves
+
+The soil that waits to come back, and the soil in the water, belong to the save that they left. Each time that the game writes a save while a river runs, and each time that erosion stops, the mod writes a record: how much soil waits at each spring, and the ground at that moment. The records are small `.account` files in `mod_configs\rak_erosion`. The mod never changes the game's own save files.
+
+The game gives a save no ID that a mod can read, so the ground does that job. When you start erosion after loading a save, the mod takes the record whose riverbed is closest to yours. Then it adds up what your ground lost or gained along the river since that record. That has these results:
+
+- A copied save gets its soil back, because its ground lost that soil too.
+- After you go back to an older save, only the soil that was missing at that time comes back.
+- On a map where the river hasn't run, nothing comes back, even if you eroded the same map in another save.
+- Soil that players dig away from the river doesn't count. Digging in the river while it runs, between a save and its record, can count as the river's.
+
+`modloader.log` shows the amount each time: `61606.0 m3 of soil from earlier visits waits to come back.` The mod keeps the last 100 records for each map, and older ones as long as a save needs them. If you delete a map's records, its rivers carry on without the soil from earlier visits. If you have `.soil` files from an earlier version, the mod ignores them and leaves them alone.
 
 ## What erodes and what doesn't
 
@@ -189,7 +202,7 @@ The game sends up to 222 changed columns per player ten times a second. The mod 
 
 An empty send queue means that the game sent the changes. It doesn't mean that the other game saved them. Every 30 seconds, `modloader.log` shows the columns sent, the longest queue, and any blocks that the game dropped.
 
-In an earlier live test, the host sent a returning guest the eroded terrain. I haven't tested whether those changes survive a host save and reload.
+In an earlier live test, the host sent a returning guest the eroded terrain. I haven't tested whether those changes, or the soil that waits, survive a host save and reload in the game. The tests do that with a made-up game.
 
 ## Build and test
 
@@ -225,9 +238,9 @@ Other tests cover the following cases.
 
 The `eddies` test compares gusts, sand roughness, a narrow slot, a drowned drop, a hydraulic jump, a pool below a steep slope, a pillar, and two mirrored bends with published values. It also checks that a straight river stays wide, that eddies never create soil, and that the number of threads doesn't change the result.
 
-There's also a 512 by 512 column site that runs the mod and its threads for 20 simulated minutes as solo, guest, and host. Separate runs cover three minutes at speed 10,000, an obstructed outlet, soil staying separate between visits in all three modes, and the last co-op send. The co-op tests compare the players' terrain byte for byte. The `diagnostic` case checks for zero terrain writes and unchanged waiting soil in all three roles.
+There's also a 512 by 512 column site that runs the mod and its threads for 20 simulated minutes as solo, guest, and host. Separate runs cover three minutes at speed 10,000, an obstructed outlet, soil that waits across visits in all three modes, and the last co-op send. The co-op tests compare the players' terrain byte for byte. The `diagnostic` case checks for zero terrain writes and unchanged waiting soil in all three roles.
 
-The `lapse` and `site_lapse` tests need an NVIDIA GPU. The first erodes a small valley at two bed speeds, checks that every cubic meter is on the bed, in the water, or off the map, and compares a run through the game with one that skips it. The second runs the whole mod on the made-up site, on a changed map and on an untouched one, and checks that the next solver takes over when the card refuses.
+The `lapse` and `site_lapse` tests need an NVIDIA GPU. The first erodes a small valley at two bed speeds, checks that every cubic meter is on the bed, in the water, or off the map, and compares a run through the game with one that skips it. The second runs the whole mod on the made-up site, on a changed map and on an untouched one, and checks that the next solver takes over when the card refuses. It also saves while the river runs, reloads, goes back to older saves, and digs in between. Each time, the soil that waits must equal what the river took from that ground.
 
 The native column test checks that the sand fraction stays constant over 10 deposition and erosion cycles, both with and without deposit history. The `reload` site test switches between two sets of saved columns on the same map as solo, host, and guest. It checks both grid sizes and reuses the player slot, site address, and map cache.
 

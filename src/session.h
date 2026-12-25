@@ -623,19 +623,23 @@ class Session {
         swprintf_s(name, L"\\%016llx.ground", groundKey);
         return folder + name;
     }
-    bool loadGround() {
-        if (folder.empty()) return false;
+    static std::vector<uint8_t> readFile(const std::wstring& path) {
         std::vector<uint8_t> bytes;
-        if (FILE* f = _wfsopen(groundPath().c_str(), L"rb", _SH_DENYWR)) {
+        if (FILE* f = _wfsopen(path.c_str(), L"rb", _SH_DENYWR)) {
             if (_fseeki64(f, 0, SEEK_END) == 0) {
                 const int64_t n = _ftelli64(f);
-                if (n > int64_t(sizeof(GroundHeader)) && n < int64_t(original.size()) * 10 + 64 && _fseeki64(f, 0, SEEK_SET) == 0) {
+                if (n > 0 && n < int64_t(1) << 30 && _fseeki64(f, 0, SEEK_SET) == 0) {
                     bytes.resize(size_t(n));
                     if (fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) bytes.clear();
                 }
             }
             fclose(f);
         }
+        return bytes;
+    }
+    bool loadGround() {
+        if (folder.empty()) return false;
+        const auto bytes = readFile(groundPath());
         GroundHeader want, was;
         want.key = groundKey, want.w = width, want.h = height;
         if (bytes.size() < sizeof was) return false;
@@ -857,23 +861,88 @@ class Session {
         if (!lapse) recycler.connect(w);
     }
 
-    // ---- Soil off the map.
-    void loadSoil(const World& w) {
-        if (waiting.key != groundKey) return;
-        const auto& entries = waiting.entries;
+    // ---- Soil off the map, on the physics thread.
+    // The ground as a `SoilRecord` keeps it.
+    std::vector<uint32_t> groundState(const World& w) const {
+        const int per = ground.native ? 4 : 1;
+        const Frame grid{(height + 3) / 4, (width + 3) / 4, frame.dx * per, frame.x0, frame.z0};
+        const auto was = originalCells(grid);
+        std::vector<uint32_t> out(was.size());
+        for (int r = 0; r < grid.rows; ++r)
+            for (int c = 0; c < grid.cols; ++c) {
+                double z = 0;
+                float water = 0;
+                int n = 0;
+                for (int y = r * per; y < std::min(frame.rows, (r + 1) * per); ++y)
+                    for (int x = c * per; x < std::min(frame.cols, (c + 1) * per); ++x) {
+                        const int i = w.at(y, x);
+                        z += w.f[Z][i], ++n, water = std::max({water, w.f[H][i], w.f[SEEN][i]});
+                    }
+                const size_t k = size_t(r) * grid.cols + c;
+                const double change = n ? z / n - was[k] : 0;
+                if (std::abs(was[k]) < 1e5f && std::abs(change) < 1e4) out[k] = SoilRecord::pack(int(std::lround(change * 1000)), water > .002f);
+            }
+        return out;
+    }
+    // Keep what `saveSoil` found, for the next time that a player loads this ground.
+    void record(const World& w, bool running) const {
         double total = 0;
-        for (const auto& e : entries) total += e.sand + e.mud;
-        if (!(total > 0)) return;
-        // Return no more soil than this ground has lost.
-        double lost = 0;
-        for (int r = 0; r < frame.rows; ++r)
-            for (int i = w.at(r, 0), e = i + frame.cols; i < e; ++i)
-                if (w.f[Z][i] < 1e5f) lost += double(recycler.original[i]) - w.f[Z][i];
-        const double area = double(frame.dx) * frame.dx, share = std::clamp(lost * area / total, 0., 1.) / area;
+        for (const auto& e : waiting.entries) total += std::abs(e.sand + e.mud);
+        if (folder.empty() || waiting.key != groundKey || total < 1) return;
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        const SoilRecord r{fileTime(now), running, waiting.entries, groundState(w)};
+        wchar_t name[56];
+        swprintf_s(name, L"\\%016llx-%016llx.account", groundKey, uint64_t(r.time));
+        keep(folder, folder + name, encode(r, groundKey, (height + 3) / 4, (width + 3) / 4));
+        pruneSoil(folder, groundKey, savesRoot());
+    }
+    // Find the soil that this ground lost on an earlier visit.
+    void recall(const World& w) {
+        const auto files = soilRecords(folder, groundKey);
+        if (files.empty()) return;
+        const auto now = groundState(w);
+        const int rows = (height + 3) / 4, cols = (width + 3) / 4;
+        const double cell = double(frame.dx) * (ground.native ? 4 : 1);
+        SoilRecord best;
+        SoilMatch fit;
+        for (auto file = files.rbegin(); file != files.rend() && !stop && fit.apart > 0; ++file) {
+            SoilRecord r;
+            if (!decode(readFile(file->second), groundKey, rows, cols, r)) continue;
+            if (const auto m = match(r, now); m.apart < fit.apart) fit = m, best = std::move(r);
+        }
+        char text[200];
+        if (fit.apart > .75) {  // Another world, where this river hasn't run.
+            std::snprintf(text, sizeof text, "This riverbed is unlike all %zu records of waiting soil for this map, so none comes back.", files.size());
+            return tell(text);
+        }
+        // A river that runs on after a save soon changes most of its bed. If the bed is still the same, then a large change
+        // is a player's, and after a stop, all of them are.
+        const bool same = fit.alike >= .8;
+        const double taken = same && !best.running ? 0 : takenSince(best, now, rows, cols, cell * cell, same ? 500 : INT_MAX);
+        double total = 0;
+        for (const auto& e : best.entries) total += e.sand + e.mud;
+        if (total > 1 && total + taken > 0) {
+            for (auto& e : best.entries) e.sand *= 1 + taken / total, e.mud *= 1 + taken / total;
+        } else if (taken != 0) best.entries.push_back({-1, -1, .25 * taken, .75 * taken});
+        waiting = {groundKey, std::move(best.entries)};
+        std::snprintf(text, sizeof text, "%.1f m3 of soil from earlier visits waits to come back. The riverbed is %.1f%% apart from its record, and took %.1f m3 since.",
+                      total + taken, fit.apart * 100, taken);
+        tell(text);
+    }
+    void tell(const char* text) {
+        Lock lock(gate);
+        if (!notice.empty()) notice += ' ';
+        notice += text;
+    }
+    void loadSoil(const World& w) {
+        if (waiting.key != groundKey) recall(w);
+        if (waiting.key != groundKey) return;
+        const double area = double(frame.dx) * frame.dx;
         const int per = ground.native ? 1 : 4;
-        for (const auto& e : entries) {
+        for (const auto& e : waiting.entries) {
             const bool placed = e.x >= 0 && e.z >= 0 && e.x < width && e.z < height;
-            recycler.add(w, placed ? w.at(e.z / per, e.x / per) : -1, e.sand * share, e.mud * share);
+            recycler.add(w, placed ? w.at(e.z / per, e.x / per) : -1, e.sand / area, e.mud / area);
         }
     }
     // Include the soil still in the water, less the changes that never reached the ground.
@@ -951,17 +1020,12 @@ class Session {
     }
     // `loadSoil` and `saveSoil` for a time lapse. Its springs bring only sand, so the mixture doesn't matter there.
     void loadSoil(const World& w, Lapse& river) {
+        if (waiting.key != groundKey) recall(w);
         if (waiting.key != groundKey) return;
-        double total = 0, lost = 0;
-        for (const auto& e : waiting.entries) total += e.sand + e.mud;
-        const auto was = originalCells(frame);
-        for (int r = 0; r < frame.rows; ++r)
-            for (int c = 0; c < frame.cols; ++c)
-                if (const float z = was[size_t(r) * frame.cols + c]; std::abs(z) < 1e5f && w.f[Z][w.at(r, c)] < 1e5f) lost += double(z) - w.f[Z][w.at(r, c)];
-        const double area = double(frame.dx) * frame.dx, share = total > 0 ? std::clamp(lost * area / total, 0., 1.) / area : 1 / area;
+        const double area = double(frame.dx) * frame.dx;
         for (const auto& e : waiting.entries) {
             const bool placed = e.x >= 0 && e.z >= 0 && e.x < width && e.z < height;
-            river.owe((e.sand + e.mud) * share, placed ? w.at(e.z / 4, e.x / 4) : -1);
+            river.owe((e.sand + e.mud) / area, placed ? w.at(e.z / 4, e.x / 4) : -1);
         }
     }
     void saveSoil(const World& w, const Lapse& river) {
@@ -1136,8 +1200,7 @@ class Session {
                 saveSupply(*before, times, trial->springs());
             } catch (const std::exception& e) {
                 supplies[int(times)] = {true, {}};
-                Lock lock(gate);
-                notice = std::string("Can't measure the springs' sand beside the river. ") + e.what();
+                tell((std::string("Can't measure the springs' sand beside the river. ") + e.what()).c_str());
             }
             trial.reset();
             if (times == bed) supply();
@@ -1152,9 +1215,11 @@ class Session {
             const Lapse& river;
             ~Keep() {
                 if (s.solverOnly) return;
-                try { s.saveSoil(w, river); } catch (...) {}
+                try { s.saveSoil(w, river), s.record(w, s.stage != Stage::Done); } catch (...) {}
             }
         } keepSoil{*this, w, river};
+        SaveWatch game(savesRoot());
+        if (!solverOnly && !game.found()) tell("Can't find the game's saves, so waiting soil is only stored when erosion stops.");
         stage = Stage::Running;
         std::vector<std::pair<float, int>> score;
         std::vector<Job> out;
@@ -1182,6 +1247,7 @@ class Session {
             const double passed = (now - last) / 1000.;
             last = now, next = now + 250;
             take(w, batch, busy, bed);
+            if (!solverOnly && game.saved()) saveSoil(w, river), record(w, true);
             if (unloadWanted) {
                 trial.reset();
                 const bool done = writeRest(w, p, busy, ending);
@@ -1386,9 +1452,11 @@ class Session {
             const World& w;
             ~Keep() {
                 if (s.solverOnly) return;
-                try { s.saveSoil(w); } catch (...) {}
+                try { s.saveSoil(w), s.record(w, s.stage != Stage::Done); } catch (...) {}
             }
         } keepSoil{*this, w};
+        SaveWatch game(savesRoot());
+        if (!solverOnly && !game.found()) tell("Can't find the game's saves, so waiting soil is only stored when erosion stops.");
         stage = Stage::Running;
         std::vector<std::pair<float, int>> score;
         std::vector<Job> out;
@@ -1411,6 +1479,7 @@ class Session {
                 p.kdep = now.kdep, p.cmax = now.cmax;
             }
             take(w, batch, busy, fast);
+            if (!solverOnly && game.saved()) saveSoil(w), record(w, true);
             if (unloadWanted) {
                 const bool fresh = copyWater(w);
                 if (stage != Stage::Unloading) begin(w, p, busy, ending);
