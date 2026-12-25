@@ -115,7 +115,7 @@ The first time that you start erosion on a map, the mod lets the map's own sprin
 
 ### Floods and deep cuts
 
-The time lapse runs far ahead of the water that you see. When you open a spring wide, the new flood digs only within 8 m of the game's own water, so dry ground stays as it is until the water arrives.
+The time lapse runs far ahead of the water that you see. So when you open a spring wide, the ground downstream holds until you see the flood arrive there. That goes for dry ground and for a riverbed. Until the mod knows how far the flood reaches, the rest of the map holds too, which can take several minutes at 25 cm. The mod stops waiting after about half an hour on a map 1 km wide.
 
 A spring that holds a level gives as much water as it takes to keep that level. When the river downstream gets deeper, it can turn into a flood. To add water, raise the flow instead.
 

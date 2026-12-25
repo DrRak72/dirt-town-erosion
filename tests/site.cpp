@@ -11,7 +11,7 @@
 #include <map>
 
 using namespace erosion;
-#define CHECK(x) ((x) ? void() : (std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x), std::exit(1)))
+#define CHECK(x) ((x) ? void() : (std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x), std::_Exit(1)))  // The mod's threads can still run.
 
 namespace {
 constexpr int N = 512, cellsAcross = N / 4, blocksAcross = N / 32, X0 = -256, Z0 = 64;
@@ -126,8 +126,13 @@ struct Water {
     }
     void start() {
         ground_();
-        for (const auto& o : outlets) w.f[SRC][w.at((o.z - Z0) / 4, (o.x - X0) / 4)] += o.rate;
         w.mark();
+        run();
+    }
+    // Five minutes with the springs as they are now.
+    void run() {
+        std::memset(w.f[SRC], 0, w.size() * 4);
+        for (const auto& o : outlets) w.f[SRC][w.at((o.z - Z0) / 4, (o.x - X0) / 4)] += o.rate;
         for (int i = 0; i < 300; ++i) advance(w, p, false);
         show();
     }
@@ -1512,6 +1517,7 @@ void reloads(Water& water, const std::vector<Cell>& first) {
     const auto springs = outlets;
     for (size_t k = 4; k < outlets.size(); ++k) outlets[k].rate *= 4;
     table(0x244C0, outlets);
+    water.run();
     // The game saves while the river runs, and the river runs on.
     const auto early = saveGame();
     on_(.3f);
@@ -1551,6 +1557,7 @@ void reloads(Water& water, const std::vector<Cell>& first) {
     // Before the first erosion, nothing waits.
     load(first, "from before the river ran");
     outlets = springs, table(0x244C0, outlets);
+    water.run();
 }
 // Cubic meters that the map's own river (left) or the channel that players dug (right) lost since `was`.
 double lostBeside(bool own, const std::vector<Cell>& was) {
@@ -1638,27 +1645,26 @@ void timeLapse(Water& water, const std::vector<Cell>& first) {
     play(water, [] { return !session->measuringSand; });
 
     // The river of the time lapse is far ahead of the game's own water. When a player opens the springs, the flood digs only
-    // near the water that the player sees. Here the game's water never rises.
-    const auto was = ground;
+    // where the player sees it. At first, the game's water doesn't rise, neither on dry ground nor in the riverbed.
     for (auto& o : outlets) o.rate *= 40;
     table(0x244C0, outlets);
-    std::vector<uint8_t> seen(size_t(N / 32) * (N / 32), 0);
-    const double from = session->riverDays;
-    play(water, [&] {
-        for (int z = 0; z < N; ++z)
-            for (int x = 0; x < N; ++x)
-                if (depth[at(z, x)] > 0)
-                    for (int r = std::max(0, z / 32 - 1); r <= std::min(N / 32 - 1, z / 32 + 1); ++r)
-                        for (int c = std::max(0, x / 32 - 1); c <= std::min(N / 32 - 1, x / 32 + 1); ++c) seen[size_t(r) * (N / 32) + c] = 1;
-        return session->riverDays > from + .05;
-    });
-    int changed = 0, early = 0;
-    for (int z = 0; z < N; ++z)
-        for (int x = 0; x < N; ++x)
-            if (std::abs(ground[at(z, x)].height() - was[at(z, x)].height()) > .02f) ++(seen[size_t(z / 32) * (N / 32) + x / 32] ? changed : early);
-    std::printf("  a flood changed %d columns near the game's water and %d elsewhere\n", changed, early);
-    CHECK(changed > 1000 && early == 0);
+    play(water, [&, from = session->riverDays.load()] { return session->riverDays > from + .1; });  // Earlier cuts are still landing.
+    const auto was = ground;
+    const auto changed = [&] {
+        int count = 0;
+        for (size_t i = 0; i < ground.size(); ++i) count += std::abs(ground[i].height() - was[i].height()) > .05f;
+        return count;
+    };
+    double from = session->riverDays;
     play(water, [&] { return session->riverDays > from + .5; });
+    const int early = changed();
+    const double kept = lostBeside(true, was);
+    // Then the flood arrives.
+    water.run();
+    from = session->riverDays;
+    play(water, [&] { return session->riverDays > from + .5; });
+    std::printf("  a flood changed %d columns before the game's water rose, and %d after\n", early, changed());
+    CHECK(early < 200 && kept < 2 && changed() > 1000);
     const double broken = lostBeside(true, was);
     std::printf("  the flood broke %.1f m3 out of the map's own riverbed\n", broken);
     CHECK(broken > 20);

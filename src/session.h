@@ -883,18 +883,87 @@ class Session {
             w.observe(w.at(r, 0), reading, size_t(r) * frame.cols, frame.cols);
         return true;
     }
-    // The time lapse runs far ahead of the game's own water, so a flood would dig where players don't see it yet. Mark the
-    // blocks within 8 m of the game's water.
-    void reach(const World& w, std::vector<uint8_t>& reached) const {
+    // The time lapse runs far ahead of the game's own water, so when a spring opens wider, its flood would dig where players
+    // don't see it yet. This tells in which blocks the game's water still has to catch up.
+    struct Flood {
+        std::vector<float> ours, shown;  // The mean depth of the water in each block before the flood, in the river and in the game.
+        std::vector<float> bed, sunk;    // The game's bed, and how much deeper its water got because the bed fell.
+        std::vector<int> cut;            // The survey after which the bed last fell.
+        std::vector<uint8_t> late;       // Empty when there's no flood to wait for.
+        std::vector<uint8_t> risen;      // Where the river's flood has been.
+        double water = 0, calm = 0;      // Seconds in the river since the spring opened, and since the flood last reached another block.
+        double play = 0;                 // Seconds in the game since the spring opened.
+        int surveys = 0;
+    };
+    static float mean(const World& w, int plane, int b) {
+        float sum = 0;
+        for (int r = 0, i = w.at(b / w.bc * 8, b % w.bc * 8); r < 8; ++r, i += w.stride)
+            for (int c = 0; c < 8; ++c)
+                if (w.f[Z][i + c] < offMap) sum += w.f[plane][i + c];
+        return sum / 64;
+    }
+    // Visit a block and the ones at most `span` blocks away.
+    template <class Visit> static void beside(const World& w, int b, int span, Visit visit) {
+        for (int y = std::max(0, b / w.bc - span); y <= std::min(w.br - 1, b / w.bc + span); ++y)
+            for (int x = std::max(0, b % w.bc - span); x <= std::min(w.bc - 1, b % w.bc + span); ++x) visit(y * w.bc + x);
+    }
+    void startFlood(const World& w, Flood& flood) const {
+        const size_t n = w.live.size();
+        flood.ours.resize(n), flood.shown.resize(n), flood.bed.resize(n), flood.sunk.resize(n), flood.cut.resize(n);
+        for (size_t b = 0; b < n; ++b) {  // Where an earlier flood is still on its way, compare with the water before that one.
+            if (!flood.late.empty() && flood.late[b]) continue;
+            flood.ours[b] = mean(w, H, int(b)), flood.shown[b] = mean(w, SEEN, int(b)), flood.bed[b] = mean(w, Z, int(b));
+            flood.sunk[b] = 0, flood.cut[b] = flood.surveys;
+        }
+        flood.late.assign(n, 1), flood.risen.assign(n, 0), flood.water = flood.calm = flood.play = 0;
+    }
+    // Call this after the game's changes to the bed are in, and before the next survey of its water.
+    void followFlood(const World& w, Flood& flood) const {
+        if (flood.late.empty()) return;
+        const int n = int(w.live.size());
+        std::vector<float> rise(n, 0.f);
+        for (int b = 0; b < n; ++b) {
+            if (!w.live[b]) continue;
+            rise[b] = mean(w, H, b) - flood.ours[b];
+            if (!flood.risen[b] && rise[b] > std::max(.02f, .1f * flood.ours[b])) flood.risen[b] = 1, flood.calm = 0;
+        }
+        // While the flood spreads in the river, any block can still get deeper. It can run far between two calls. Most floods
+        // cross the map at more than 1 m/s. Where the game's water never gets as deep as the river's, don't wait forever.
+        const double crossing = double(std::max(frame.rows, frame.cols)) * frame.dx;
+        const bool spreads = flood.water < crossing || (flood.calm < crossing / 4 && flood.water < 4 * crossing);
+        std::vector<uint8_t> came(n, 0);
+        bool waits = false;
+        for (int b = 0; b < n; ++b) {
+            flood.late[b] = 0;
+            if (flood.play > 2 * crossing) continue;
+            if (w.live[b]) {
+                // Water also gets deeper where the bed falls under it, until it has run off. That isn't the flood.
+                const float bed = mean(w, Z, b), deeper = mean(w, SEEN, b) - flood.shown[b];
+                if (bed < flood.bed[b] - 1e-4f) flood.sunk[b] += flood.bed[b] - bed, flood.cut[b] = flood.surveys;
+                flood.bed[b] = bed;
+                if (flood.surveys >= flood.cut[b] + 2) flood.sunk[b] = std::clamp(deeper, 0.f, flood.sunk[b]);
+                came[b] = deeper - flood.sunk[b] >= std::max({.002f, .05f * flood.shown[b], .5f * rise[b]});
+            }
+            flood.late[b] = !came[b] && (spreads || rise[b] > std::max(.002f, .1f * flood.ours[b]));
+        }
+        if (ground.native)  // These blocks are 2 m wide, and the two waters can part by that much.
+            for (int b = 0; b < n; ++b)
+                if (came[b]) beside(w, b, 1, [&](int k) { flood.late[k] = 0; });
+        for (uint8_t late : flood.late) waits |= late != 0;
+        if (!waits) flood = {};
+    }
+    // Mark the blocks where the river can change the ground: within 8 m of the game's water, and not where a flood is still
+    // on its way there.
+    void reach(const World& w, const Flood& flood, std::vector<uint8_t>& reached) const {
         reached.resize(w.live.size());
-        const int beside = ground.native ? 4 : 1;
+        if (!flood.late.empty()) std::fill(reached.begin(), reached.end(), uint8_t(0));
         for (int b = 0; b < int(reached.size()); ++b) {
             bool water = false;
             for (int k = 0, i = w.at(b / w.bc * 8, b % w.bc * 8); k < 64 && !water; ++k) water = w.f[SEEN][i + k / 8 * w.stride + k % 8] > .002f;
-            if (!water) continue;
-            for (int y = std::max(0, b / w.bc - beside); y <= std::min(w.br - 1, b / w.bc + beside); ++y)
-                for (int x = std::max(0, b % w.bc - beside); x <= std::min(w.bc - 1, b % w.bc + beside); ++x) reached[size_t(y) * w.bc + x] = 1;
+            if (water) beside(w, b, ground.native ? 4 : 1, [&](int k) { reached[k] = 1; });
         }
+        if (!flood.late.empty())
+            for (size_t b = 0; b < reached.size(); ++b) reached[b] &= uint8_t(!flood.late[b]);
     }
     void connect(World& w) {
         std::memset(w.f[SRC], 0, w.size() * 4);
@@ -1401,6 +1470,7 @@ class Session {
         int crowded = 0;     // Rises while the co-op link can't keep up with the water.
         bool rough = false;  // Schedule a block at 10 cm of change instead of 2 cm.
         const float step = p.step;
+        Flood flood;
         for (;;) {
             while (clockMs < next && !(unloadWanted && stage != Stage::Unloading)) {
                 if (stop) return;
@@ -1432,18 +1502,25 @@ class Session {
             }
             if (stage == Stage::Unloading) stage = Stage::Running;  // Switched on again before the soil was all written.
             const auto from = std::chrono::steady_clock::now();
-            const bool news = copyWater(w);
             const int plumbing = outletVersion;
-            if (plumbing != plumbed) river.reached.clear();  // The water changes course or level, and what it left behind can wait.
-            if (news || river.reached.empty()) reach(w, river.reached);
             if (plumbing != plumbed) {
+                river.reached.clear();  // The water changes course or level, and what it left behind can wait.
                 plumbed = plumbing, connect(w), river.connect();
+                bool more = false;
+                for (size_t i = 0; i < w.size() && !more; ++i) more = w.f[SRC][i] > before->f[SRC][i] || w.f[LEVEL][i] > before->f[LEVEL][i];
+                if (more && !solverOnly) startFlood(w, flood);
                 // Other springs bring other sand. Until a new measurement is ready, each one keeps its share.
                 for (int k : {SRC, LEVEL}) std::memcpy(before->f[k], w.f[k], w.size() * 4);
                 trial.reset(), young.reset(), then.clear(), supplies.clear();
                 follows = false, learned = 0, sampling = false;
                 if (!known(bed).springs.empty()) supply();
             }
+            flood.play += passed;
+            const bool held = !flood.late.empty();
+            followFlood(w, flood);
+            const bool news = copyWater(w);
+            flood.surveys += news;
+            if (news || held || river.reached.empty()) reach(w, flood, river.reached);
 
             // The first truckloads that a player moves can turn the river. Banks that fall in after a cut belong to the river.
             if (follows && dug > 20 + .05 * wrote) follows = false, learned = 0, sampling = false;
@@ -1508,6 +1585,7 @@ class Session {
                     }
                     paced([&] { river.update(); });
                     owed -= river.beat(), days += day, learned += day;
+                    flood.water += river.beat(), flood.calm += river.beat();
                 }
                 river.store();
                 brought += (river.brought() - broughtBefore) * bed, broughtBefore = river.brought(), lapseOwed = river.owed();
