@@ -65,6 +65,13 @@ void adaptiveBudget() {
     CHECK(b.percent == 25);
     frames(1, 5000, true);
     CHECK(b.percent == 25 && b.baselineMs == 33);
+    FrameBudget lapse;  // The game drops from 77 to 56 fps because of the ground that changes.
+    lapse.limit(100), lapse.allowedMs = 1000. / 30;
+    for (int i = 0; i < 100; ++i) lapse.frame(now += 13, false);
+    for (int i = 0; i < 1000; ++i) lapse.frame(now += 18, true);
+    CHECK(lapse.percent == 100);
+    for (int i = 0; i < 300; ++i) lapse.frame(now += 45, true);
+    CHECK(lapse.percent == FrameBudget::minimum);
     frames(50, 20, false);
     CHECK(b.baselineMs < 33);
     b.limit(5);

@@ -82,8 +82,9 @@ void performance(const Session& s, const Totals& t) {
              s.frameTime / 1000, renderBudget.baselineMs, t.simulated, s.columnsWritten, s.writeMs / s.frames,
              s.tilesWritten, s.writingTicks);
     if (s.lapse)
-        api->Log(modId, "River day %.2f. Speed %.0f of %.0f, bed %.0f times real time%s.", s.riverDays.load(), s.pacedSpeed.load(),
-                 s.speed.load(), s.bedSpeed.load(), s.measuringSand ? ", measuring the sand in the rivers" : "");
+        api->Log(modId, "River day %.2f. Speed %.0f of %.0f, bed %.0f times real time%s. Springs bring %.1f m3/s. The game and players raised %.0f m3 and lowered %.0f m3.",
+                 s.riverDays.load(), s.pacedSpeed.load(), s.speed.load(), s.bedSpeed.load(),
+                 s.measuringSand ? ", measuring the sand in the rivers" : "", t.inflow, t.raised, t.lowered);
 }
 
 void stop(const char* why) {
@@ -451,6 +452,9 @@ void onFrame(uintptr_t site) {
         const bool solving = session && session->backend > 0 && (stage == Stage::Settling || stage == Stage::Running);
         // Keep the pre-erosion baseline through the CPU-heavy map rebuild and final terrain writes.
         if (session && !solving && renderBudget.baselineMs > 0) return;
+        // A time lapse changes so much ground that the game's own work slows the frames, whatever the solver does. Its player
+        // asked for speed, so back off only under 30 fps.
+        renderBudget.allowedMs = session && session->lapse ? 1000. / 30 : 0;
         renderBudget.frame(now, solving);
         if (solving) session->gpuPercent = renderBudget.percent;
     });

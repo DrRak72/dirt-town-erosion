@@ -1536,7 +1536,7 @@ void lapseTrouble(Water& water) {
     CHECK(session->bedSpeed <= 1);
     play(water, [] { return session->riverDays >= .1; }, false);
     CHECK(session->bedSpeed == 2 && !logged("Can't measure the springs' sand"));
-    for (int z = 300; z < 340; ++z) for (int x = 180; x < 200; ++x) ground[at(z, x)].thickness[2] -= 1;
+    for (int z = 300; z < 340; ++z) for (int x = 180; x < 280; ++x) ground[at(z, x)].thickness[2] -= 1;
     play(water, [] { return logged("Can't measure the springs' sand"); }, false);
     CHECK(session->riverDays < .7 && session->backend == 3);
     play(water, [] { return session->riverDays >= .3; }, false);

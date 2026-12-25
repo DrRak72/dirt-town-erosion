@@ -60,6 +60,8 @@ struct Totals {
     double balance{}, dry{};         // Net unwritten fill, and the part of all fills stranded on dry land.
     double refused{};                // Forecast erosion canceled by a later ground survey.
     double dropped{}, carried{};     // Cubic meters the water dropped, and took away, when erosion was switched off.
+    double raised{}, lowered{};      // Time lapse: cubic meters of ground that the game and players moved.
+    double inflow{};                 // Time lapse: cubic meters of water a second from the springs, without the ones that hold a level.
     double columns{};                // Columns still to write while unloading, roughly.
     double queued{};                 // Cubic meters in those writes, excluding skipped changes.
     double flowMs{};                 // Physics time per game second.
@@ -302,7 +304,8 @@ class Session {
     SRWLOCK gate = SRWLOCK_INIT;
     Totals totals{};                 // Guarded by `gate`.
     std::string notice;              // Guarded by `gate`.
-    double dug = 0;                  // Soil that others moved, in cubic meters at 1 m cells. Physics thread only.
+    double dug = 0, moved = 0;       // Soil that players and the mod moved, in cubic meters at 1 m cells. Physics thread only.
+    double raised = 0, lowered = 0;  // The same for every change that the mod didn't write.
     SedimentBudget sediment;         // Physics thread only.
     Recycler recycler;               // Physics thread only.
     Loan loan;                       // Physics thread only.
@@ -766,8 +769,12 @@ class Session {
             for (int k = 0; k < 64; ++k) {
                 const int i = w.at(by + k / 8, bx + k % 8);
                 Spot& p = s.spot[k];
-                // Loose soil that settles by itself moves less than this.
-                if (const float other = std::abs(p.z - w.f[Z][i] - s.made[k]); p.z < offMap && w.f[Z][i] < offMap && other > .3f) dug += other;
+                if (p.z < offMap && w.f[Z][i] < offMap) {
+                    const float other = p.z - w.f[Z][i] - s.made[k];
+                    (other > 0 ? raised : lowered) += std::abs(other);
+                    if (std::abs(other) > .3f) dug += std::abs(other);  // Loose soil that settles by itself mostly moves less.
+                    moved += std::abs(s.made[k]);
+                }
                 w.f[Z][i] = p.z;
                 if (s.detail && !p.portions.empty()) w.portions[i] = std::move(p.portions);
                 else if (!w.portions.empty()) w.portions.erase(i);
@@ -1038,7 +1045,7 @@ class Session {
         std::vector<Inlet> then;       // What the springs brought at that time.
         double age = 0;                // River days until then.
         const bool worn = restore(*before) > .1;
-        dug = 0;
+        dug = moved = raised = lowered = 0;
         bool follows = !worn;  // The river started on the original map with these springs, so its own sand counts.
         Split split = Split::of(speed);
         float bed = worn ? split.bed() : split.early(0);
@@ -1157,8 +1164,8 @@ class Session {
                 if (!known(bed).springs.empty()) supply();
             }
 
-            // The first truckloads that a player moves can turn the river.
-            if (follows && dug > 20) follows = false, learned = 0, sampling = false;
+            // The first truckloads that a player moves can turn the river. Banks that fall in after a cut belong to the river.
+            if (follows && dug > 20 + .05 * moved) follows = false, learned = 0, sampling = false;
 
             // Change the speed of the bed once the springs' sand at that speed is known.
             split = Split::of(speed);
@@ -1247,6 +1254,9 @@ class Session {
             totals.simulated = int64_t(days * 86400);
             totals.flowMs = workMs / seconds, workMs = 0;
             totals.active = river.tiles(), totals.late = int(skipped);
+            totals.raised = raised, totals.lowered = lowered;
+            totals.inflow = 0;
+            for (const auto& spring : river.springs) totals.inflow += w.f[SRC][spring.cell];
         }
     }
 #endif

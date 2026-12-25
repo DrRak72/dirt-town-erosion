@@ -43,6 +43,8 @@ The 25 cm solver adjusts to your frame rate automatically. The `gpu budget` sett
 
 The mod measures how long the game takes to draw a frame before GPU flow starts. If it hasn't measured enough frames yet, it aims for 30 fps. It starts at 40% or your limit, whichever is lower. Every half second it checks the frame rate, backs off when frames slow down, and works back up to your limit as they recover.
 
+In the time lapse, the game's own work on the changed ground slows the frames too. There, erosion backs off only when the game falls under 30 fps. For smoother frames, lower the limit or the speed.
+
 At 60%, the worker aims to spend at most 60% of each work and pause cycle on GPU work. This limit applies to erosion alone. If you need more room for rendering, lower the limit. Erosion can take longer, but the grid stays at 25 cm. Even a limit of 100 lets the controller back off when frames slow down.
 
 DirectCompute reuses unchanged inputs and skips empty 8 by 8 tiles. Water reaching a tile boundary wakes its neighbor before the next substep. When the GPU budget is under 100, the worker submits each substep in two short bursts. It reads the flood boundary once per batch of up to eight substeps. It uses GPU timestamps to adjust the pauses. When timestamps are unavailable, it uses elapsed time.

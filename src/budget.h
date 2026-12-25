@@ -10,6 +10,7 @@ struct FrameBudget {
     static constexpr int minimum = 10, initial = 40, defaultCap = 60;
     int cap = defaultCap, percent = initial;
     double baselineMs{}, frameMs{};
+    double allowedMs{};  // Frames can always take this long before the share drops.
     double previous{}, elapsed{};
     int frames{};
     bool active{};
@@ -42,7 +43,7 @@ struct FrameBudget {
             return;
         }
         // Aim for the game's own cadence. Use 30 fps if erosion started immediately.
-        const double target = baselineMs ? baselineMs : 1000. / 30;
+        const double target = std::max(allowedMs, baselineMs ? baselineMs : 1000. / 30);
         if (frameMs > target * 1.15) percent = std::max(minimum, percent * 3 / 4);
         else if (frameMs < target * 1.07) percent = std::min(cap, percent + 3);
     }
