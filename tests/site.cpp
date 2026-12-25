@@ -1533,9 +1533,9 @@ void lapseTrouble(Water& water) {
     untilRunning();
     renderBudget.percent = 100;
     CHECK(session->bedSpeed <= 1);
-    play(water, [] { return session->riverDays >= .2; }, false);
+    play(water, [] { return session->riverDays >= .1; }, false);
     CHECK(session->bedSpeed == 2);
-    play(water, [] { return session->riverDays >= .6; }, false);
+    play(water, [] { return session->riverDays >= .3; }, false);
     CHECK(logged("Can't measure the springs' sand") && session->backend == 3);
     CHECK(session->bedSpeed == 5 && session->measuringSand);
     lapse::Device::reserve = reserve;

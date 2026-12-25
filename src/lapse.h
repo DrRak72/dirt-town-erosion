@@ -118,7 +118,7 @@ struct Split {
     }
     float bed() const { return steps[step]; }
     // The speed of the bed on an untouched map after so many days of erosion.
-    float early(double day) const { return steps[std::min(step, day < .1 ? 0 : day < .5 ? 1 : day < Split::days ? 2 : 3)]; }
+    float early(double day) const { return steps[std::min(step, day < .05 ? 0 : day < .2 ? 1 : day < Split::days ? 2 : 3)]; }
 };
 
 struct Inlet {

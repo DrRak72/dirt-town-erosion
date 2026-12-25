@@ -82,7 +82,7 @@ In the time lapse, speed is how many times faster than in real time the river ag
 | 1,000 | 86 seconds | The water runs 200 times faster, and each pass changes the bed 5 times as much. |
 | 5,000 | 17 seconds | The water runs 500 times faster, and each pass changes the bed 10 times as much. |
 
-A river changes the most in its first two days. On a map that nobody has changed, the bed starts at its real speed and takes the steps in the table up at river days 0.1, 0.5, and 2. This keeps the river on its course.
+A river changes the most in its first two days. On a map that nobody has changed, the bed starts at its real speed and takes the steps in the table up at river days 0.05, 0.2, and 2. This keeps the river on its course.
 
 The graphics card, the frame rate, or the game's terrain can hold a fast river back. When that happens, the river skips time and never erosion. It ages more slowly than you asked, but it takes the same course. On an RTX 3080 Ti, the first day of Valley at 5,000 took 26 seconds, because the game needs time to take all of the changes. Maps with more water reach lower speeds: Stonefall reached about 900 and Quackistan about 230.
 

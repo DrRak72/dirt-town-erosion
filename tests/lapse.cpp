@@ -52,8 +52,8 @@ void speeds() {
     CHECK(bed(1) == 1 && bed(100) == 1 && bed(250) == 1 && bed(251) == 2 && bed(500) == 2 && bed(1000) == 5);
     CHECK(bed(2500) == 10 && bed(5000) == 10 && bed(10000) == 10);
     const auto early = [](float speed, double day) { return Split::of(speed).early(day); };
-    CHECK(early(5000, 0) == 1 && early(5000, .1) == 2 && early(5000, .5) == 5 && early(5000, 2) == 10);
-    CHECK(early(1000, .2) == 2 && early(1000, 1) == 5 && early(1000, 3) == 5 && early(500, 0) == 1 && early(500, 1) == 2 && early(100, 1) == 1);
+    CHECK(early(5000, 0) == 1 && early(5000, .1) == 2 && early(5000, .3) == 5 && early(5000, 2) == 10);
+    CHECK(early(1000, .1) == 2 && early(1000, 1) == 5 && early(1000, 3) == 5 && early(500, 0) == 1 && early(500, 1) == 2 && early(100, 1) == 1);
 }
 
 // Erode for an eighth of a day. Every cubic meter must be on the bed, in the water, or off the map, whatever the speed.
