@@ -203,8 +203,11 @@ CELLS(planCells) {
 }
 // ---- Slides
 FLOW float height(const View& v, int i) { return v(BED, i) + v(DZ, i); }
+constexpr float looseLayer = .01f;  // Meters of deposit that slide on their own, even over rock and gravel.
+FLOW float layerOf(const View& v, int i) { return fmaxf(0.f, v(DEP, i) + v(DDEP, i)); }
 FLOW bool mobile(const View& v, int i) {
-    return v(GROUND, i) < 1e5f && v(KD, i) > 0 && v(GRAVEL, i) == 0 && canCut(v, i) && v(ACC, i) + v(DZ, i) > -v.q.ahead;
+    const bool soft = v(KD, i) > 0 && v(GRAVEL, i) == 0;
+    return v(GROUND, i) < 1e5f && (soft || layerOf(v, i) >= looseLayer) && canCut(v, i) && v(ACC, i) + v(DZ, i) > -v.q.ahead;
 }
 // How wet the ground is, from 0 to 1.
 CELLS(soak) {
@@ -225,8 +228,8 @@ FLOW void slideOffers(const View& v, int i, bool first) {
         const int j = hop(v, i, k);
         exposed += v(FULL, j) > .002f && here > height(v, j) + .03f;
     }
-    const float saturation = v(SOAK, i), layer = fmaxf(0.f, v(DEP, i) + v(DDEP, i));
-    const bool loose = layer >= .01f;
+    const float saturation = v(SOAK, i), layer = layerOf(v, i);
+    const bool loose = layer >= looseLayer;
     const float supply = layer + (loose ? 0.f : fmaxf(0.f, natural(v, i) + fminf(0.f, v(DZ, i) - v(DDEP, i))));
     if (!(supply > 1e-5f)) return;
     const float sand = loose ? (layer > 0 ? clampf((v(DEPS, i) + v(DDS, i)) / layer, 0, 1) : 0) : v(SAND, i);
@@ -281,7 +284,7 @@ CELLS(slideOut) {  // MQ holds the soil that leaves, T6 the loose share of it, a
             for (int r = 0; r < reach; ++r) j = hop(v, j, dir);
             total += v(T0 + dir, i) * v(T5, j);
         }
-    const float layer = fmaxf(0.f, v(DEP, i) + v(DDEP, i));
+    const float layer = layerOf(v, i);
     v(MQ, i) = total, v(T6, i) = total > 0 ? fminf(1.f, layer / total) : 0;
     v(T7, i) = layer > 0 ? clampf((v(DEPS, i) + v(DDS, i)) / layer, 0, 1) : 0;
 }

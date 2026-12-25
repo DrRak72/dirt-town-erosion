@@ -162,7 +162,6 @@ class Lapse {
     std::vector<Account> accounts;         // By spring.
     std::vector<Account> basins;           // By river.
     double stray = 0;                      // Soil that left through water that no spring reaches.
-    std::vector<int> exits;                // Where soil can leave the map.
     std::vector<double> counted;           // By cell: the soil that left there and is in an account.
     std::vector<float> ownerOf, distance;  // Host copies of OWNER and DIST.
     int unpaced = 0;                       // Updates since the last estimate of the flow.
@@ -315,12 +314,7 @@ class Lapse {
     // Credit the springs with the soil that left the map in their water.
     void credit() {
         fetch(ownerOf.data(), lapse::OWNER), fetch(distance.data(), lapse::DIST);
-        for (int i : exits) {
-            const double now = w.exported(i) * d.pars.fast, more = now - counted[i];
-            if (more == 0) continue;
-            counted[i] = now;
-            (distance[i] < 1e9f ? accounts[int(ownerOf[i])].owed : stray) += more;
-        }
+        settle();
     }
     // Spread what a river lost over its springs, by how much water each one brings. What left through other water goes to
     // all rivers.
@@ -450,8 +444,6 @@ class Lapse {
         }
         accounts.swap(books), unpaced = 0;
         for (auto& a : accounts) a.fed = 0;
-        exits.clear();
-        cells([&](int i) { if (w.f[erosion::EDGE][i] > 0 || w.f[erosion::LEVEL][i] > -1e8f) exits.push_back(i); });
         std::fill(distance.begin(), distance.end(), 1e9f);
         must(d.clearPools());
         total.assign(springs.size(), 0), measures = 0;
@@ -520,7 +512,8 @@ class Lapse {
         }
         *to += soil;
     }
-    // Credit the soil that the world sent off the map outside an update, wherever it was.
+    // Credit the soil that left the map since the last call. This looks at every cell, because a border that wears down can
+    // become a way out, and the world also sends soil off the map outside an update.
     void settle() {
         for (size_t i = 0; i < counted.size(); ++i)
             if (const double now = w.exported(int(i)) * d.pars.fast; now != counted[i])

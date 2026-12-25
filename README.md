@@ -118,7 +118,7 @@ Some springs hold a pool at a fixed level. Those bring sand only with the water 
 
 That alone replaces only part of what a river loses, so all the soil that leaves the map comes back too. The mod counts it for each river. After the first two river days, the springs add the missing soil, spread over about 10 river days. A river that loses more gets more back, until as much comes in as goes out. The soil comes back as sand, because the current would carry mud straight through again.
 
-The amounts come from the map itself, so this works on any map. A river still wears its bed down and builds bars, but the loss levels off. On Valley at speed 5,000, the river is short between 17,000 and 86,000 m³ of soil from day 20 to day 60, and the shortage doesn't keep growing. Without the return, it's short 164,000 m³ on day 60 and still losing more.
+The amounts come from the map itself, so this works on any map. A river still wears its bed down and builds bars, but the loss levels off. On Valley at speed 5,000, the river is short 56,000 m³ of soil on average from day 20 to day 40, and 55,000 m³ from day 40 to day 60. It swings between 17,000 and 77,000 m³ as the lower river fills up and digs itself out. Without the return, it's short 164,000 m³ on day 60 and still losing more.
 
 The missing soil waits for one visit, the same as with the other solvers.
 
@@ -260,11 +260,12 @@ With `gpu = 0`, the mod uses the 1 m CPU solver. Set it before you start erosion
 The time lapse keeps the water, the soil in it, and the bed on the card, in `src/lapse.cu` and the files that it includes. Each update runs two seconds of water in small steps and then changes the bed once. It uses only published river physics, without the limits that the other solvers need for play:
 
 - Digging, banks, and slides use the same soil thresholds and rates as the other solvers.
+- Loose sand and mud slump wherever they're too steep, even on rock and gravel.
 - The sand that a current holds follows [Engelund and Hansen (1967)](https://resolver.tudelft.nl/uuid:81101b08-04b5-4082-9121-861949c336c9). More than that settles, and less picks up loose sand.
 - Mud settles only where the force on the bed is under 0.1 pascals.
 - Up to speed 250, the bed changes at its real rate for each second of water. Above that, each update counts 2, 5, or 10 times, which is the morphological factor in [Delft3D-FLOW](https://content.oss.deltares.nl/delft3d4/Delft3D-FLOW_User_Manual.pdf). Factors over 10 change the river's course, so the mod doesn't use them.
 
-At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. I tuned the higher speeds against a run of Valley in real time, and then compared the other maps without more tuning. These runs use the solver alone, on ground with a single soil. The following table shows the soil that each map lost at speed 5,000, compared with real time:
+At speeds up to 250, the physics is the same as in real time, apart from the sand that the springs bring. I tuned the higher speeds against a run of Valley in real time, and then compared the other maps without more tuning. These runs use the solver alone, on ground with a single soil, and the soil that leaves the map doesn't come back. The following table shows the soil that each map lost at speed 5,000, compared with real time:
 
 | Map | River days 0 to 2 | After that |
 | --- | --- | --- |

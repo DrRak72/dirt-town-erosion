@@ -1470,6 +1470,11 @@ void timeLapse(Water& water, const std::vector<Cell>& first) {
     }
     CHECK(saved >= 1);
 
+    // While the river runs, everything that left waits to come back, even where the border wore down and became a way out.
+    const auto running = session->report();
+    std::printf("  %.1f m3 is off the map, and %.1f of it waits\n", running.left, running.held);
+    CHECK(running.left > 10 && std::abs(running.held - running.left) < .002 * running.cut + .05);
+
     // Off: the mod writes the rest of the bed. The soil in the water goes with the water.
     int worst = 0;
     const auto t = unload(worst);

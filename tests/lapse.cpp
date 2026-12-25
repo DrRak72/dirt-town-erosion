@@ -226,6 +226,26 @@ void slides() {
     CHECK(real > 100 && std::abs(quick / real - 1) < .05);
 }
 
+// Sand can't stand as a pillar, even on rock. Only the sand slides.
+void pillars() {
+    const auto map = pond(1, 30);
+    std::fill_n(map->f[K], map->size(), 0.f);
+    const std::vector<float> rock(map->f[Z], map->f[Z] + map->size());
+    const int middle = map->at(48, 48);
+    map->f[Z][middle] += 8, map->f[H][middle] -= 8, map->f[DEP][middle] = map->f[DEPS][middle] = 8;
+    map->mark(), map->prime();
+    Lapse water(*map, settings(1), 1, true);
+    for (int k = 0; k < 600; ++k) water.update();
+    water.store();
+    double sand = 0, most = 0, least = 0;
+    for (size_t i = 0; i < map->size(); ++i) {
+        const double d = double(map->f[Z][i]) + map->f[ACC][i] - rock[i];
+        sand += d, most = std::max(most, d), least = std::min(least, d);
+    }
+    std::printf("  a pillar of 8.0 m3 of sand on rock slumps to %.1f m, and %.2f m3 of it stays\n", most, sand);
+    CHECK(most < 2 && least > -.001 && std::abs(sand - 8) < .05);
+}
+
 // A spring can hold a level over many cells. Waves push water out of such a pool and back. Only water that leaves it for
 // good brings sand: here, what fills the space that slides open up around the pool at first.
 void pools() {
@@ -340,6 +360,7 @@ int main() try {
     switched();
     dry();
     slides();
+    pillars();
     pools();
     alone();
     returned();
