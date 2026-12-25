@@ -275,6 +275,45 @@ void alone() {
     CHECK(moved > 10 && gap < .1 * moved);
 }
 
+// Everything that leaves the map waits for the springs of its own river and comes back with their water.
+void returned() {
+    // Two valleys side by side. Nothing erodes in the second one.
+    const auto one = valley(10);
+    World map(rows, 2 * cols);
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < 2 * cols; ++x) {
+            const int i = map.at(y, x), from = one->at(y, x % cols);
+            for (int k : {Z, ZMIN, K, TC, SAND, LEVEL, EDGE, SRC}) map.f[k][i] = one->f[k][from];
+            if (x >= cols) map.f[K][i] = 0;
+            if (x % cols == 0 || x % cols == cols - 1) map.f[Z][i] += 5;
+        }
+    map.mark(), map.prime();
+    const std::vector<float> start(map.f[Z], map.f[Z] + map.size());
+    Lapse river(map, settings(10), 10, true);
+    river.payback = 86400;
+    for (int k = 0; k < 450; ++k) river.update(false);
+    for (auto& s : river.springs) s.share = .001;
+    double before = 0, brought = 0, came = 0;
+    for (int day = 1; day <= 3; ++day) {
+        for (int k = 0; k < 86400 / (river.beat() * 10); ++k) river.update();
+        river.store();
+        double net = 0, held = 0, left = 0, first = 0, second = 0;
+        for (int y = 0; y < rows; ++y)
+            for (int x = 0; x < 2 * cols; ++x) {
+                const int i = map.at(y, x);
+                net += double(start[i]) - map.f[Z][i] - map.f[ACC][i], held += (double(map.f[S][i]) + map.f[M][i]) * 10, left += map.exported(i) * 10;
+            }
+        river.eachAccount([&](int cell, double soil) { (cell >= 0 && cell % map.stride - map.at(0, 0) % map.stride >= cols ? second : first) += soil; });
+        CHECK(std::abs(river.owed() - (left - river.brought() * 10)) < 1e-6 * left + .01 && std::abs(net - held - river.owed()) < .002 * (left + net) + .1);
+        CHECK(river.rivers == 2 && first > 100 && std::abs(second) < .1 * first);
+        const double part = (river.brought() * 10 - brought) / (left - before);
+        std::printf("  day %d: %.0f m3 left, %.0f%% of it came back, and %.0f m3 wait\n", day, left - before, 100 * part, river.owed());
+        CHECK(part > came);
+        before = left, brought = river.brought() * 10, came = part;
+    }
+    CHECK(came > .7);
+}
+
 // The bed waits at the limit when the game doesn't take the changes.
 void limit() {
     auto map = valley(10);
@@ -303,6 +342,7 @@ int main() try {
     slides();
     pools();
     alone();
+    returned();
     limit();
     std::puts("lapse: passed");
 } catch (const std::exception& e) {

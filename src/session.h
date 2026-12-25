@@ -310,6 +310,7 @@ class Session {
     Recycler recycler;               // Physics thread only.
     Loan loan;                       // Physics thread only.
     Turns turns;                     // Physics thread only.
+    double lapseOwed{};             // Time lapse, physics thread only: soil that waits to come back, as a depth of bed summed over cells.
     double brought{}, broughtBefore{};  // Time lapse, physics thread only: soil from the springs, as a depth of bed summed over cells.
     std::deque<Sample> inbox;       // Guarded by `gate`: simulation thread to worker.
     std::vector<Job> jobs;           // Guarded by `gate`: worker to simulation thread.
@@ -948,6 +949,32 @@ class Session {
         bytes.insert(bytes.end(), reinterpret_cast<const uint8_t*>(springs.data()), reinterpret_cast<const uint8_t*>(springs.data() + springs.size()));
         keep(folder, supplyPath(head), bytes);
     }
+    // `loadSoil` and `saveSoil` for a time lapse. Its springs bring only sand, so the mixture doesn't matter there.
+    void loadSoil(const World& w, Lapse& river) {
+        if (waiting.key != groundKey) return;
+        double total = 0, lost = 0;
+        for (const auto& e : waiting.entries) total += e.sand + e.mud;
+        const auto was = originalCells(frame);
+        for (int r = 0; r < frame.rows; ++r)
+            for (int c = 0; c < frame.cols; ++c)
+                if (const float z = was[size_t(r) * frame.cols + c]; std::abs(z) < 1e5f && w.f[Z][w.at(r, c)] < 1e5f) lost += double(z) - w.f[Z][w.at(r, c)];
+        const double area = double(frame.dx) * frame.dx, share = total > 0 ? std::clamp(lost * area / total, 0., 1.) / area : 1 / area;
+        for (const auto& e : waiting.entries) {
+            const bool placed = e.x >= 0 && e.z >= 0 && e.x < width && e.z < height;
+            river.owe((e.sand + e.mud) * share, placed ? w.at(e.z / 4, e.x / 4) : -1);
+        }
+    }
+    void saveSoil(const World& w, const Lapse& river) {
+        count(w);
+        const auto t = report();
+        const double area = double(frame.dx) * frame.dx, extra = t.water + t.balance;
+        std::vector<SoilEntry> entries;
+        river.eachAccount([&](int cell, double soil) {
+            const double all = soil * area + (cell < 0 ? extra : 0), sand = .25 * all;
+            entries.push_back({cell < 0 ? -1 : (cell % w.stride - 8) * 4, cell < 0 ? -1 : (cell / w.stride - 1) * 4, sand, all - sand});
+        });
+        waiting = {groundKey, std::move(entries)};
+    }
     // Put the map's own ground back into a copy of the world. Returns how far the wet ground has moved from it on average.
     double restore(World& map) const {
         const auto was = originalCells(frame);
@@ -1000,6 +1027,7 @@ class Session {
         } catch (const std::exception& e) {
             deviceError = e.what();
         }
+        lapseOwed = 0;  // The next solver reads what `saveSoil` kept.
         // The card failed. The next solver starts from the game's ground, so write the rest of the bed first.
         if (stage == Stage::Running) {
             std::deque<Sample> batch;
@@ -1063,6 +1091,7 @@ class Session {
         w.leads = true;
         Lapse river(w, p, bed, false);
         river.ahead(solverOnly ? 1e9f : 1.5f);
+        river.payback = paybackDays * 86400;
         backend = 3;
 
         // Let the currents develop before they can move soil.
@@ -1115,6 +1144,17 @@ class Session {
         };
         if (worn) supply();
         else river.measuring = true;
+        if (!solverOnly) loadSoil(w, river);
+        lapseOwed = river.owed();
+        struct Keep {  // However this visit ends.
+            Session& s;
+            const World& w;
+            const Lapse& river;
+            ~Keep() {
+                if (s.solverOnly) return;
+                try { s.saveSoil(w, river); } catch (...) {}
+            }
+        } keepSoil{*this, w, river};
         stage = Stage::Running;
         std::vector<std::pair<float, int>> score;
         std::vector<Job> out;
@@ -1144,7 +1184,9 @@ class Session {
             take(w, batch, busy, bed);
             if (unloadWanted) {
                 trial.reset();
-                if (writeRest(w, p, busy, ending)) {
+                const bool done = writeRest(w, p, busy, ending);
+                river.settle(), lapseOwed = river.owed();
+                if (done) {
                     stage = Stage::Done;
                     return;
                 }
@@ -1179,7 +1221,7 @@ class Session {
                     const double left = w.exported(int(i)) * bed / want;
                     w.f[OUT_][i] = float(left), w.f[OUT_REM][i] = float(left - w.f[OUT_][i]);
                 }
-                brought += load * (double(want) - bed);
+                brought += load * (double(want) - bed), river.owe(-load * (double(want) - bed));
                 soil(want / bed);
                 bed = want;
                 sediment.owed *= sediment.times / bed, sediment.times = bed;
@@ -1225,7 +1267,7 @@ class Session {
                     owed -= river.beat(), days += day, learned += day;
                 }
                 river.store();
-                brought += (river.brought() - broughtBefore) * bed, broughtBefore = river.brought();
+                brought += (river.brought() - broughtBefore) * bed, broughtBefore = river.brought(), lapseOwed = river.owed();
                 if (sampling && learned >= Split::days) {
                     river.hold(), sampling = false;
                     if (known(bed).springs.empty()) {
@@ -1429,7 +1471,7 @@ class Session {
         const double area = double(frame.dx) * frame.dx, times = sediment.times, debt = sediment.owed * times;
         Lock lock(gate);
         totals.water = (water * times - loan.total()) * area, totals.left = (left * times - brought - recycler.returned - recycler.repaid) * area;
-        totals.returned = (brought + recycler.returned) * area, totals.held = recycler.waiting() * area;
+        totals.returned = (brought + recycler.returned) * area, totals.held = (lapseOwed + recycler.waiting()) * area;
         totals.pending = (cuts + fills + std::abs(debt)) * area;
         totals.pendingCuts = cuts * area, totals.pendingFills = fills * area;
         totals.balance = (fills - cuts - debt) * area;

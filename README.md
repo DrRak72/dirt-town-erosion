@@ -112,11 +112,15 @@ Springs that put out clean water forever cut every river down to gravel. A real 
 
 ### In a time lapse
 
-Each spring brings as much sand as its own river holds. On a map that nobody has changed, the mod measures that while the river runs through its first two days, and then keeps the average. For another bed speed, on a map with changes, or after you switch a spring on or off, it measures on a copy of the map while your river keeps going. The copy goes through the river's first hours in slow steps too, because a small stream that starts fast digs another course and holds more sand. The mod saves the result in `mod_configs\rak_erosion`, one small file for each map and bed speed, so it measures only once.
+Each spring starts with as much sand as its own river holds. On a map that nobody has changed, the mod measures that while the river runs through its first two days, and then keeps the average. For another bed speed, on a map with changes, or after you switch a spring on or off, it measures on a copy of the map while your river keeps going. The copy goes through the river's first hours in slow steps too, because a small stream that starts fast digs another course and holds more sand. The mod saves the result in `mod_configs\rak_erosion`, one small file for each map and bed speed, so it measures only once.
 
 Some springs hold a pool at a fixed level. Those bring sand only with the water that leaves the pool, not with the waves inside it.
 
-The amounts come from the map itself, so this works on any map. A river still wears its bed down and builds bars. The springs replace part of what it loses, not all of it.
+That alone replaces only part of what a river loses, so all the soil that leaves the map comes back too. The mod counts it for each river. After the first two river days, the springs add the missing soil, spread over about 10 river days. A river that loses more gets more back, until as much comes in as goes out. The soil comes back as sand, because the current would carry mud straight through again.
+
+The amounts come from the map itself, so this works on any map. A river still wears its bed down and builds bars, but the loss levels off. On Valley at speed 5,000, the river is short between 17,000 and 86,000 m³ of soil from day 20 to day 60, and the shortage doesn't keep growing. Without the return, it's short 164,000 m³ on day 60 and still losing more.
+
+The missing soil waits for one visit, the same as with the other solvers.
 
 ### With the other solvers
 

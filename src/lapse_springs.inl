@@ -101,7 +101,7 @@ CELLS(upstreamCells) {
     const int k = int(v(SID, i)), pool = poolOf(v, i);
     if (k < 0) return;
     const float water = pool < 0 ? v(SRC, i) * v.q.tick : fmaxf(0.f, v(GIVEN, i)) * v.t.pools[pool].gives;
-    const float sand = water * v.t.shares[k];
+    const float sand = fminf(water * v.t.shares[k], fmaxf(0.f, dense * v(FULL, i) - v(S, i) - v(M, i)));  // A thin film has no room for more.
     v(S, i) += sand;
-    atomicAdd(v.t.brought, double(sand));
+    atomicAdd(&v.t.fed[k].sand, double(sand)), atomicAdd(&v.t.fed[k].water, double(water));
 }

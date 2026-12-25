@@ -45,6 +45,7 @@ struct Pars {
 struct Pace { float deep; unsigned moving, over1, over2, broken; };  // What the next update needs to choose its time step.
 struct Span { int from, to, steps; bool survey; };                   // Some of the small steps of an update.
 struct Course { float flow, sand; };
+struct Fed { double sand, water; };                                  // What a spring brought, as depths summed over cells.
 // Neighboring cells that a spring holds at a level. All volumes are depths summed over cells.
 struct Pool {
     float net, out, cells;  // Water that left all of its cells together in this update, and that left the ones with an outflow.
@@ -73,7 +74,7 @@ struct Device {
         int *roots, *rows;       // By spring: the first spring of its river, and the number of its river.
         float* shares;           // By spring: the sand that its water brings.
         Pool* pools;             // By spring that is a pool.
-        double* brought;         // The sand that the springs brought, as a depth summed over cells.
+        Fed* fed;                // By spring, since the last `takeFed`.
         int* slots;
         float* batch;
     } host{}, gpu{};
@@ -104,7 +105,7 @@ struct Device {
     bool course(int rivers, int springs);   // Fill host.courses.
     bool sendShares(int springs);
     bool clearPools();
-    bool takeBrought();                     // Read host.brought and start over.
+    bool takeFed(int springs);              // Read host.fed and start over.
 };
 }  // namespace erosion::lapse
 
@@ -152,6 +153,19 @@ class Lapse {
     int updates = 0, measures = 0;
     double brought_ = 0;
     bool clear = false;
+    // The soil that left the map with the water of each spring and hasn't come back, in meters of ground summed over cells.
+    struct Account {
+        double owed{};
+        double flow{};  // Water from the spring, in meters of depth a second.
+        double fed{};   // Water since the last estimate of the flow.
+    };
+    std::vector<Account> accounts;         // By spring.
+    std::vector<Account> basins;           // By river.
+    double stray = 0;                      // Soil that left through water that no spring reaches.
+    std::vector<int> exits;                // Where soil can leave the map.
+    std::vector<double> counted;           // By cell: the soil that left there and is in an account.
+    std::vector<float> ownerOf, distance;  // Host copies of OWNER and DIST.
+    int unpaced = 0;                       // Updates since the last estimate of the flow.
 
     // Planes that `World` holds too. The game changes the first group, and the solver the second.
     static constexpr int fromGame[][2] = {{Z, lapse::GROUND}, {K, lapse::KD}, {TC, lapse::TC}, {MIX, lapse::GRAVEL}, {SAND, lapse::SAND}, {ZMIN, lapse::ZMIN},
@@ -289,6 +303,45 @@ class Lapse {
         for (int k = 0; k < n; k += longest) must(d.water({k, std::min(n, k + longest), n, survey}));
         w.dt = dt, w.steps += n;
     }
+    // Charge each spring for the soil it brought.
+    void collect() {
+        if (springs.empty()) return;
+        must(d.takeFed(int(springs.size())));
+        for (size_t k = 0; k < springs.size(); ++k) {
+            const auto& fed = d.host.fed[k];
+            brought_ += fed.sand, accounts[k].owed -= fed.sand * d.pars.fast, accounts[k].fed += fed.water;
+        }
+    }
+    // Credit the springs with the soil that left the map in their water.
+    void credit() {
+        fetch(ownerOf.data(), lapse::OWNER), fetch(distance.data(), lapse::DIST);
+        for (int i : exits) {
+            const double now = w.exported(i) * d.pars.fast, more = now - counted[i];
+            if (more == 0) continue;
+            counted[i] = now;
+            (distance[i] < 1e9f ? accounts[int(ownerOf[i])].owed : stray) += more;
+        }
+    }
+    // Spread what a river lost over its springs, by how much water each one brings. What left through other water goes to
+    // all rivers.
+    void share() {
+        if (unpaced) {
+            const double seconds = unpaced * double(d.pars.tick), blend = 1 - std::exp(-seconds / smoothing);
+            for (auto& a : accounts) a.flow += (a.fed / seconds - a.flow) * (a.flow > 0 ? blend : 1), a.fed = 0;
+            unpaced = 0;
+        }
+        basins.assign(rivers, {});
+        double all = 0;
+        for (size_t k = 0; k < accounts.size(); ++k) {
+            auto& river = basins[d.host.rows[k]];
+            river.owed += accounts[k].owed, river.flow += accounts[k].flow, all += accounts[k].flow;
+        }
+        if (!(all > 0)) return;
+        for (auto& river : basins) river.owed += stray * river.flow / all;
+        stray = 0;
+        for (size_t k = 0; k < accounts.size(); ++k)
+            if (const auto& river = basins[d.host.rows[k]]; river.flow > 0) accounts[k].owed = river.owed * accounts[k].flow / river.flow;
+    }
     void supply() {
         const int count = int(springs.size());
         if (!count) return;
@@ -302,6 +355,10 @@ class Lapse {
                 int& r = row[d.host.roots[k]];
                 if (r < 0) r = rivers++;
                 d.host.rows[k] = r;
+            }
+            if (payback > 0) {
+                fetch(w.f[OUT_], lapse::EXPORT_MASS), fetch(w.f[OUT_REM], lapse::REM);
+                collect(), credit(), share();
             }
             changed = true;
         }
@@ -320,9 +377,15 @@ class Lapse {
             // Springs that share a river bring the same water.
             std::vector<double> sum(rivers), rate(rivers);
             for (int k = 0; k < count; ++k) sum[d.host.rows[k]] += springs[k].share * (springs[k].rate + 1e-9), rate[d.host.rows[k]] += springs[k].rate + 1e-9;
-            for (int k = 0; k < count; ++k) d.host.shares[k] = clear ? 0.f : float(sum[d.host.rows[k]] / rate[d.host.rows[k]]);
+            for (int k = 0; k < count; ++k) {
+                const int r = d.host.rows[k];
+                double sand = sum[r] / rate[r];
+                if (payback > 0 && !measuring && basins[r].flow > 0) sand += basins[r].owed / (basins[r].flow * payback);
+                d.host.shares[k] = clear ? 0.f : float(std::clamp(sand, 0., mostSand));
+            }
             must(d.sendShares(count));
         }
+        ++unpaced;
     }
 
   public:
@@ -330,6 +393,8 @@ class Lapse {
     std::vector<Inlet> springs;
     int rivers = 0;
     bool measuring = false;  // The springs follow the sand in the river's own water.
+    double payback = 0;      // Seconds of erosion over which lost soil comes back, or 0 to keep no accounts.
+    static constexpr double mostSand = .15;  // By volume, in the water of a spring.
 
     // The world holds the water in H and the ground in Z. `commit` is for a world without a game.
     Lapse(World& world, const Params& p, float bed, bool commit) : w(world) {
@@ -339,7 +404,7 @@ class Lapse {
         try {
             must(d.open(int(std::min(w.live.size() + 2, size_t(20000)))));
             slot.assign(w.live.size(), 0);
-            soak.assign(w.size(), 0);
+            soak.assign(w.size(), 0), counted.assign(w.size(), 0), ownerOf.assign(w.size(), -1), distance.assign(w.size(), 1e9f);
             connect();
         } catch (...) {
             d.close();
@@ -353,6 +418,7 @@ class Lapse {
     // Read the springs. Call again after the water sources change. A spring that stays keeps its share of sand, and a new
     // one gets the mean.
     void connect() {
+        collect();
         std::vector<Inlet> now;
         springOf.assign(w.size(), -1);
         const auto cells = [&](auto visit) { for (int y = 0; y < w.rows; ++y) for (int x = 0; x < w.cols; ++x) visit(w.at(y, x)); };
@@ -375,6 +441,18 @@ class Lapse {
         if (now.size() > Device::maxSprings) throw std::runtime_error("The map has too many springs");
         now.swap(springs);
         adopt(now);
+        // A spring that stays keeps its account.
+        std::vector<Account> books(springs.size());
+        for (size_t k = 0; k < now.size(); ++k) {
+            const auto same = std::find_if(springs.begin(), springs.end(), [&](const Inlet& s) { return s.cell == now[k].cell; });
+            if (same != springs.end()) books[same - springs.begin()] = accounts[k];
+            else stray += accounts[k].owed;
+        }
+        accounts.swap(books), unpaced = 0;
+        for (auto& a : accounts) a.fed = 0;
+        exits.clear();
+        cells([&](int i) { if (w.f[erosion::EDGE][i] > 0 || w.f[erosion::LEVEL][i] > -1e8f) exits.push_back(i); });
+        std::fill(distance.begin(), distance.end(), 1e9f);
         must(d.clearPools());
         total.assign(springs.size(), 0), measures = 0;
         updates = 0;  // Trace the rivers again.
@@ -414,8 +492,8 @@ class Lapse {
         for (const auto& k : shared) fetch(w.f[k[0]], k[1]);
         for (const auto& k : results) fetch(w.f[k[0]], k[1]);
         if (d.pars.commit) fetch(w.f[erosion::Z], lapse::GROUND);
-        must(d.takeBrought());
-        brought_ += *d.host.brought;
+        collect();
+        if (payback > 0) credit();
     }
     // How far the bed may get ahead of the game's ground, in meters, and the number of cells that are close to that and
     // that the game still accepts.
@@ -429,6 +507,28 @@ class Lapse {
                     if (const float change = d.pin[t * 64 + k]; std::abs(change) > .8f * d.pars.ahead)
                         count += w.accepts(corner(d.host.where[t]) + k / 8 * w.stride + k % 8, change);
         return count;
+    }
+    // The soil that left the map and hasn't come back, in meters of ground summed over cells.
+    double owed() const { return std::accumulate(accounts.begin(), accounts.end(), stray, [](double sum, const Account& a) { return sum + a.owed; }); }
+    // Add soil that waits to come back. It goes to the spring nearest to `cell`, or to all rivers.
+    void owe(double soil, int cell = -1) {
+        double* to = &stray;
+        double nearest = 1e30;
+        for (size_t k = 0; k < springs.size() && cell >= 0; ++k) {
+            const double dy = springs[k].cell / w.stride - cell / w.stride, dx = springs[k].cell % w.stride - cell % w.stride;
+            if (dx * dx + dy * dy < nearest) nearest = dx * dx + dy * dy, to = &accounts[k].owed;
+        }
+        *to += soil;
+    }
+    // Credit the soil that the world sent off the map outside an update, wherever it was.
+    void settle() {
+        for (size_t i = 0; i < counted.size(); ++i)
+            if (const double now = w.exported(int(i)) * d.pars.fast; now != counted[i])
+                (distance[i] < 1e9f ? accounts[int(ownerOf[i])].owed : stray) += now - counted[i], counted[i] = now;
+    }
+    template <class Visit> void eachAccount(Visit visit) const {  // The cell of the spring, or -1, and the soil.
+        visit(-1, stray);
+        for (size_t k = 0; k < springs.size(); ++k) visit(springs[k].cell, accounts[k].owed);
     }
     double brought() const { return brought_; }  // The sand from the springs so far, as a depth summed over cells.
     double beat() const { return d.pars.tick; }  // Seconds of water in each update.
@@ -459,6 +559,9 @@ inline std::unique_ptr<World> copyMap(const World& w, float soil = 1) {
     return copy;
 }
 
+// The soil that a river loses comes back in its springs over about this many river days, so the river ends up about this many
+// days of its own loss behind. In 3 days, Valley loses half as much, but the piles along its middle grow from 3 m to 5 m.
+constexpr double paybackDays = 10;
 constexpr double settling = 900;  // Seconds of water that let the currents develop before soil can move.
 // The part of the first two days of erosion that sets what the springs bring. Before it, the river sheds the loose soil
 // that lies in its way.

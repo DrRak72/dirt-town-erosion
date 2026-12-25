@@ -1490,11 +1490,17 @@ void timeLapse(Water& water, const std::vector<Cell>& first) {
     CHECK(std::abs((cut - fill) - (t.cut - t.fill)) < .05);
     CHECK(std::abs(balance) < .002 * t.cut + .05);
     CHECK(t.water < .01 && t.pending < std::max(1., .02 * cut));
+    // Everything that left the map waits to come back.
+    CHECK(std::abs(t.held - t.left) < .002 * t.cut + .05);
 
-    // The next start knows the springs' sand.
+    // The next start knows the springs' sand, and the waiting soil is still there.
     begin();
     play(water, [] { return session->riverDays >= .1; });
     CHECK(session->bedSpeed == 10 && !session->measuringSand);
+    play(water, [] { return session->report().returned > 0; });
+    const auto next = session->report();
+    std::printf("  %.1f m3 waited at the stop, and %.1f after the restart\n", t.held + t.balance, next.held - next.left);
+    CHECK(t.held > 10 && std::abs(next.held - next.left - t.held - t.balance) < .002 * t.cut + .1);
     // A slower bed needs its own measurement.
     values["speed"] = "1000";
     play(water, [] { return session->measuringSand.load(); });

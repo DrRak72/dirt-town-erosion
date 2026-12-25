@@ -40,7 +40,7 @@ help = "Show the river's age and speed on screen while a time lapse runs. Applie
 [[setting]]
 name = "recycle"
 default = "1"
-help = "Let the springs bring soil. In a time lapse, they bring as much as the river itself holds on the original map. With the other solvers, they bring back what the river carried off the map. Turn this off for clean springs, which cut the riverbed down to gravel over time. Applies right away."
+help = "Let the springs bring back the soil that the river carries off the map. In a time lapse, they also bring as much as the river itself holds on the original map. Turn this off for clean springs, which cut the riverbed down to gravel over time. Applies right away."
 
 [[setting]]
 name = "gpu budget"

@@ -352,7 +352,7 @@ bool Device::open(int tiles) {
         };
         take(t.tiles, capacity), take(t.where, capacity), take(t.order, capacity), take(t.flags, 2 * size_t(capacity)), take(t.marks, 2 * size_t(capacity));
         take(t.pace, 1), take(t.wet, 2 * size_t(capacity)), take(t.changed, 1), take(t.courses, maxSprings);
-        take(t.roots, 2 * maxSprings), take(t.rows, maxSprings), take(t.shares, maxSprings), take(t.pools, maxSprings), take(t.brought, 1);
+        take(t.roots, 2 * maxSprings), take(t.rows, maxSprings), take(t.shares, maxSprings), take(t.pools, maxSprings), take(t.fed, maxSprings);
         take(t.slots, maxBatch), take(t.batch, size_t(maxBatch) * planes * 64);
         return size_t(at - base);
     };
@@ -361,7 +361,7 @@ bool Device::open(int tiles) {
     CHECK(cudaMallocHost(&tablesHost, size));
     std::memset(tablesHost, 0, size);
     lay(static_cast<char*>(tablesHost), host), lay(static_cast<char*>(tablesGpu), gpu);
-    CHECK(cudaMemsetAsync(gpu.brought, 0, sizeof *gpu.brought, WORK));
+    CHECK(cudaMemsetAsync(gpu.fed, 0, maxSprings * sizeof *gpu.fed, WORK));
     // Everything without a tile is a dry wall.
     Blanks blanks;
     for (int k = 0; k < planes; ++k) blanks.values[k] = blank(k);
@@ -516,9 +516,9 @@ bool Device::clearPools() {
     CHECK(cudaMemsetAsync(gpu.pools, 0, maxSprings * sizeof *gpu.pools, WORK));
     return wait();
 }
-bool Device::takeBrought() {
-    TOHOST(brought, 1);
-    CHECK(cudaMemsetAsync(gpu.brought, 0, sizeof *gpu.brought, WORK));
+bool Device::takeFed(int springs) {
+    TOHOST(fed, springs);
+    CHECK(cudaMemsetAsync(gpu.fed, 0, springs * sizeof *gpu.fed, WORK));
     return wait();
 }
 }  // namespace erosion::lapse
